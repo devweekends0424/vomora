@@ -1,0 +1,57 @@
+[package]
+name = "aivtuber"
+version = "0.2.0"
+edition = "2024"
+description = "A local-first Bevy AI VTuber with VRM, LLM chat, and speech"
+license = "MIT OR Apache-2.0"
+build = "build.rs"
+
+[features]
+default = []
+macos-camera = []
+candle = ["dep:aivtuber-candle-qwen2"]
+syphon = [
+    "dep:block2",
+    "dep:objc2-core-foundation",
+    "dep:objc2-metal",
+    "dep:wgpu",
+    "dep:wgpu-hal",
+]
+
+[dependencies]
+aivtuber-candle-qwen2 = { path = "crates/candle-qwen2-prototype", optional = true }
+bevy = "0.19"
+bevy_egui = { version = "0.42", features = ["accesskit"] }
+bevy_vrm1 = { path = "crates/bevy_vrm1" }
+libc = "0.2"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+webp-rust = "=0.3.2"
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+cpal = "0.17.3"
+reqwest = { version = "0.13", features = ["blocking", "json", "rustls", "stream"], default-features = false }
+base64 = "0.22.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+sysinfo = { version = "0.38.4", default-features = false, features = ["disk", "system"] }
+toml_edit = "0.25.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"], optional = true }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLCommandBuffer", "MTLDevice", "MTLTexture", "block2"], optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSRunningApplication", "libc"] }
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSBundle", "NSProcessInfo", "NSString"] }
+security-framework = "3.7.0"
+wgpu = { version = "29", default-features = false, features = ["metal", "wgsl"], optional = true }
+wgpu-hal = { version = "29", default-features = false, features = ["metal"], optional = true }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

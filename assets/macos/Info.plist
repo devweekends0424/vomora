@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>aivtuber</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.example.aivtuberpreview</string>
+	<key>CFBundleName</key>
+	<string>AIVTuber</string>
+	<key>CFBundleDisplayName</key>
+	<string>AIVTuber</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>0.2.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ローカル音声認識を使う場合に、発話を録音して文字起こしするためマイクを使用します。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>開始操作で有効にしたときだけ、顔の向き・まばたき・口の動き、および設定で任意に有効化した上半身の腕の動きをアバターへ反映するためカメラを使用します。映像は保存・送信しません。</string>
+</dict>
+</plist>

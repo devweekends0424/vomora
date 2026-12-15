@@ -1,0 +1,16 @@
+/target/
+/dist/
+/logs/
+/reports/
+/assets/private/
+.DS_Store
+.env
+.env.*
+*.vrm
+*.vrma
+*.gguf
+*.safetensors
+*.pem
+*.p12
+*.key
+settings.json
