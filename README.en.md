@@ -1,6 +1,6 @@
 # vomora 0.2.0 — Source Preview
 
-[日本語](README.md)
+[日本語](README.md) · [What to bring for each feature](HELP.md#english)
 
 **Give your VRM avatar a voice with local AI.**
 

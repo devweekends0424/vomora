@@ -1,6 +1,6 @@
 # vomora 0.2.0 — Public Preview Candidate
 
-[English](README.en.md)
+[English](README.en.md) · [使う機能ごとに自分で用意するもの](HELP.md#日本語)
 
 **ローカルAIの返事を、VRMアバターにしゃべらせる。**
 
