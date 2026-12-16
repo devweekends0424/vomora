@@ -32,3 +32,10 @@ Bring a VRM 1.0 avatar you have permission to use. Models and speech engines are
 ## Preview status
 
 The current source passed an all-targets check on Debian 13 (x86-64). On earlier 0.2.0 preview builds, avatar rendering was checked on macOS, and a native build and offline WAV conversion were checked on Linux. Live replies from the new connection controls, Linux and Windows GUI, recording, OBS integration, and live audio have not been verified on this release candidate. The default build does not require Apple SDKs, Xcode, Swift, or Syphon.
+
+
+### OBS captions and Syphon (update candidate)
+
+- In Stream Output / OBS, enable captions for the current session only. Set an OBS text source to read the displayed UTF-8 file. Captions start off. AI captions show after playback; microphone captions show after manually requested transcription, even before sending a chat message. Check them in a private preview first. This feature does not continuously record.
+- Syphon-enabled macOS builds can optionally start sending video on launch. This is off by default and never starts streaming or recording in OBS. The standard build requires neither Syphon nor Apple SDKs.
+- Native macOS speech now sanitizes angle markup so known expression tags do not cause silent output. The private development build passed a test utterance and automatic OBS video reconnection on Mac. Physical microphone captions and the Linux/Windows GUI remain unverified for this public candidate.

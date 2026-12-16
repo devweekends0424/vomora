@@ -89,6 +89,7 @@ mod persona_card;
 mod reply_sentences;
 mod resource_inventory;
 mod settings_schema;
+mod obs_captions;
 mod settings_storage;
 mod stt_failure;
 mod starter_presets;
@@ -698,6 +699,8 @@ fn main() {
         }
     };
     let (settings, settings_warning) = AppSettings::load();
+    #[cfg(all(target_os = "macos", feature = "syphon"))]
+    let syphon_enabled_on_start = settings.syphon_enabled_on_start;
     let persist_loaded_vrm_path = std::env::var("AI_VTUBER_VRM_PREVIEW_ONLY")
         .map(|value| value != "1")
         .unwrap_or(true);
@@ -788,6 +791,7 @@ fn main() {
     })
     .insert_resource(ChatState {
         audio_muted: settings.audio_muted_on_start,
+        obs_captions: obs_captions::ObsCaptions::from_settings_path(config_path()),
         ..default()
     })
     .init_resource::<SpeechTaskLauncher>()
@@ -834,6 +838,7 @@ fn main() {
         (configure_ui_font, chat_panel).chain(),
     )
     .add_systems(DetachedDebuggerContextPass, detached_debugger_panel)
+    .add_systems(Last, maintain_obs_captions)
     .add_systems(Update, add_stage_layer_to_main_camera)
     .add_systems(Update, sync_avatar_output_camera.after(update_avatar_camera))
     .add_systems(
@@ -986,7 +991,12 @@ fn main() {
     );
 
     #[cfg(all(target_os = "macos", feature = "syphon"))]
-    app.add_plugins(syphon_output::SyphonOutputPlugin);
+    {
+        app.add_plugins(syphon_output::SyphonOutputPlugin);
+        app.world_mut()
+            .resource_mut::<syphon_output::SyphonOutputControl>()
+            .enabled = syphon_enabled_on_start;
+    }
 
     app.run();
 }
@@ -2310,6 +2320,16 @@ impl Drop for LocalSayDiagnosticFiles {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_say_safe_text(text: &str) -> String {
+    // say can silently produce zero frames for unknown angle markup. Treat
+    // transcript text as text; only the caller's trusted pbas prefix is markup.
+    text.replace("[[", "［［")
+        .replace("]]", "］］")
+        .replace('<', "＜")
+        .replace('>', "＞")
+}
+
 #[cfg(target_os = "macos")]
 fn synthesize_macos_say_wav_no_playback(
     text: &str,
@@ -2324,7 +2344,7 @@ fn synthesize_macos_say_wav_no_playback(
     };
     let temporary = LocalSayDiagnosticFiles::create()?;
     let cancel = AtomicBool::new(false);
-    let safe_text = text.replace("[[", "［［").replace("]]", "］］");
+    let safe_text = macos_say_safe_text(text);
     let utterance = format!("[[pbas {}]]{}", settings.macos_voice_pitch, safe_text);
     let mut synth = std::process::Command::new("/usr/bin/say");
     synth
@@ -4214,6 +4234,7 @@ impl UiLanguage {
 #[serde(default)]
 struct AppSettings {
     ui_language: UiLanguage,
+    syphon_enabled_on_start: bool,
     llm_provider: LlmProvider,
     ollama_url: String,
     openai_compatible_url: String,
@@ -5067,6 +5088,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             ui_language: UiLanguage::default(),
+            syphon_enabled_on_start: false,
             llm_provider: LlmProvider::Ollama,
             ollama_url: "http://127.0.0.1:11434".to_owned(),
             openai_compatible_url: "https://api.openai.com/v1".to_owned(),
@@ -5690,6 +5712,15 @@ impl AppSettings {
         write_settings_atomically(&path, &bytes)
     }
 
+    #[cfg(all(target_os = "macos", feature = "syphon"))]
+    fn save_syphon_startup_preference(enabled: bool) -> Result<(), String> {
+        let path = config_path().ok_or_else(|| "設定ディレクトリを特定できません。".to_owned())?;
+        let mut document = Self::editable_settings(&path)?;
+        document.insert("syphon_enabled_on_start".to_owned(), serde_json::Value::Bool(enabled));
+        let bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+        write_settings_atomically(&path, &bytes)
+    }
+
     fn save_audio_mute_preference(&self) -> Result<(), String> {
         let path = config_path().ok_or_else(|| "設定ディレクトリを特定できません。".to_owned())?;
         let mut document = Self::editable_settings(&path)?;
@@ -6067,6 +6098,7 @@ struct ChatState {
     draft: String,
     /// Global TTS/BGM output mute, restored from the saved launch preference.
     audio_muted: bool,
+    obs_captions: obs_captions::ObsCaptions,
     show_preset_name_input: String,
     openai_api_key_entry: String,
     openai_compatible_api_key_entry: String,
@@ -6626,6 +6658,8 @@ impl VideoOutputPage {
 struct DetachedDebuggerWindowState {
     reveal_output: bool,
     video_output_page: VideoOutputPage,
+    #[cfg(all(target_os = "macos", feature = "syphon"))]
+    syphon_startup_save_failed: bool,
     window: Option<Entity>,
     camera: Option<Entity>,
     font_context_camera: Option<Entity>,
@@ -9804,9 +9838,10 @@ fn detached_debugger_panel(
     #[cfg(all(target_os = "macos", feature = "syphon"))] mut syphon_control: ResMut<
         syphon_output::SyphonOutputControl,
     >,
+    mut settings: ResMut<AppSettings>,
     mut output_preview: ResMut<AvatarOutputPreviewState>,
     mut telemetry: ResMut<StudioTelemetry>,
-    chat: Res<ChatState>,
+    mut chat: ResMut<ChatState>,
     avatar: Res<AvatarState>,
     vmc_input: Res<VmcFaceInputRuntime>,
     resources: Res<ResourceSafetyState>,
@@ -9880,6 +9915,36 @@ fn detached_debugger_panel(
                     ui.separator();
                     ui.checkbox(&mut syphon_control.enabled, "Syphonへ映像を送る");
                     ui.label(syphon_control.status_text());
+                    let language = settings.ui_language;
+                    let mut start_on_launch = settings.syphon_enabled_on_start;
+                    if ui
+                        .checkbox(
+                            &mut start_on_launch,
+                            language.text("起動時にSyphonを開始", "Start Syphon on launch"),
+                        )
+                        .changed()
+                    {
+                        match AppSettings::save_syphon_startup_preference(start_on_launch) {
+                            Ok(()) => {
+                                settings.syphon_enabled_on_start = start_on_launch;
+                                debugger.syphon_startup_save_failed = false;
+                            }
+                            Err(_) => debugger.syphon_startup_save_failed = true,
+                        }
+                    }
+                    ui.small(language.text(
+                        "次回起動からアバター映像をこのMac内のSyphonへ送ります。現在の送信状態は変わりません。",
+                        "Sends avatar video to Syphon on this Mac from the next launch. Does not change the current output.",
+                    ));
+                    if debugger.syphon_startup_save_failed {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            language.text(
+                                "起動時のSyphon設定を保存できませんでした。前の設定を維持しています。",
+                                "Could not save Syphon startup preference. The previous setting was kept.",
+                            ),
+                        );
+                    }
                     if syphon_control.can_retry() && ui.button("Syphonの開始を再試行").clicked() {
                         syphon_control.request_retry();
                     }
@@ -9895,6 +9960,43 @@ fn detached_debugger_panel(
                     ui.small("このビルドはMac内のプレビューと録画に対応します。外部アプリに直接渡すにはSyphon対応ビルドが必要です。");
                 }
             });
+        ui.separator();
+        {
+            let language = settings.ui_language;
+            let mut captions_enabled = chat.obs_captions.enabled;
+            let captions_available = chat.obs_captions.path().is_some();
+            if ui
+                .add_enabled(
+                    captions_available,
+                    egui::Checkbox::new(
+                        &mut captions_enabled,
+                        language.text("OBS用字幕をこの起動中だけ出す", "Enable OBS captions for this session"),
+                    ),
+                )
+                .changed()
+            {
+                chat.obs_captions.set_enabled(captions_enabled);
+            }
+            ui.small(language.text(
+                "AIは読み上げ完了後、マイクは録音ボタンで認識できた文をOBSの字幕ファイルに出します。未送信のマイク認識もOBSに表示されます。常時録音はしません。",
+                "Writes AI text after playback completes and manual microphone transcripts to the OBS caption file. Microphone transcripts can appear in OBS before you send them. Does not record continuously.",
+            ));
+            if let Some(path) = chat.obs_captions.path() {
+                ui.label(path.display().to_string());
+                if ui.button(language.text("字幕ファイルのパスをコピー", "Copy caption file path")).clicked() {
+                    ui.ctx().copy_text(path.display().to_string());
+                }
+            }
+            if chat.obs_captions.file_error || !captions_available {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    language.text(
+                        "字幕ファイルを更新できません。古い字幕が残る場合はOBSで字幕ソースを非表示にしてください。",
+                        "Could not update the caption file. Hide the OBS caption source if old text remains.",
+                    ),
+                );
+            }
+        }
         ui.separator();
         let update_interval_samples = telemetry
             .update_interval_history
@@ -14096,6 +14198,8 @@ fn chat_panel(
                         serde_json::json!({"provider": "whisper.cpp-local"}),
                         "ローカル文字起こしを開始しました",
                     ));
+                    let caption_mic = !state.audio_muted;
+                    state.obs_captions.prepare_microphone(caption_mic);
                     let (receiver, cancel) = start_local_transcription(
                         settings.whisper_model_path.clone(),
                         settings.whisper_initial_prompt.clone(),
@@ -14137,6 +14241,7 @@ fn chat_panel(
                     if let Some(cancel) = state.stt_cancel.as_ref() {
                         cancel.store(true, Ordering::Relaxed);
                     }
+                    state.obs_captions.discard();
                     state.status = "録音・文字起こしを中止しています…".to_owned();
                 }
             });
@@ -15056,6 +15161,7 @@ fn request_speech_cancel(chat: &mut ChatState, reason: &'static str) -> bool {
     chat.speech_cancel_requested_at = Some(Instant::now());
     chat.speech_cancel_reason = Some(reason);
     cancel.store(true, Ordering::Relaxed);
+    chat.obs_captions.discard();
     true
 }
 
@@ -15123,6 +15229,7 @@ fn apply_audio_mute(
     chat.audio_muted = muted;
     if muted {
         suppress_pending_reply_audio(chat);
+        chat.obs_captions.discard();
     }
     settings.audio_muted_on_start = muted;
     let active_speech = chat.speech_pending.is_some()
@@ -15210,6 +15317,7 @@ fn emergency_audio_stop(
     }
 
     let suppressed_reply = suppress_pending_reply_audio(chat);
+    chat.obs_captions.discard();
     let stop_speech = speech_active && request_speech_cancel(chat, "emergency");
     let stop_bgm = bgm_active && request_bgm_stop(bgm, "emergency");
     if !stop_speech && !stop_bgm && !suppressed_reply {
@@ -19790,49 +19898,51 @@ fn read_bounded_json_body<T: serde::de::DeserializeOwned>(
 }
 
 fn parse_reply_expression(reply: &str) -> (String, Option<FaceExpression>) {
-    let open_tag = "<expression>";
-    let close_tag = "</expression>";
     let mut spoken_reply = String::with_capacity(reply.len());
     let mut remaining = reply;
     let mut selected_expression = None;
 
-    while let Some(open_index) = remaining.find(open_tag) {
+    while let Some(open_index) = remaining.find('<') {
         spoken_reply.push_str(&remaining[..open_index]);
-        let value_start = open_index + open_tag.len();
-        let Some(relative_end) = remaining[value_start..].find(close_tag) else {
-            spoken_reply.push_str(&remaining[open_index..]);
-            remaining = "";
-            break;
-        };
-        let value_end = value_start + relative_end;
-        if let Some(expression) = FaceExpression::from_llm_tag(&remaining[value_start..value_end]) {
-            selected_expression = Some(expression);
+        remaining = &remaining[open_index..];
+
+        if let Some(value) = remaining.strip_prefix("<expression>") {
+            let Some((value, suffix)) = value.split_once("</expression>") else {
+                break;
+            };
+            if let Some(expression) = FaceExpression::from_llm_tag(value) {
+                selected_expression = Some(expression);
+            }
+            // A complete expression element is metadata, even for an unknown mood.
+            remaining = suffix;
+            continue;
         }
-        // Expression tags are model metadata, even when the value is outside
-        // the supported mood list. Never leave their markup in chat or TTS.
-        remaining = &remaining[value_end + close_tag.len()..];
+
+        // Match only exact bare mood tokens, including inline ones. Comparison
+        // operators and other bracketed text remain in the conversation.
+        let token_len = remaining[1..]
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        let token_end = 1 + token_len;
+        if remaining.as_bytes().get(token_end) == Some(&b'>')
+            && let Some(expression) = FaceExpression::from_llm_tag(&remaining[1..token_end])
+        {
+            selected_expression = Some(expression);
+            remaining = &remaining[token_end + 1..];
+            if remaining.chars().all(is_expression_tag_suffix) {
+                spoken_reply.truncate(spoken_reply.trim_end().len());
+                remaining = remaining.trim_start();
+            }
+            continue;
+        }
+
+        spoken_reply.push('<');
+        remaining = &remaining[1..];
     }
+
     spoken_reply.push_str(remaining);
     let mut spoken_reply = spoken_reply.trim().to_owned();
-
-    // Small local models sometimes emit `<neutral>` instead of the requested
-    // `<expression>neutral</expression>` marker and wrap the reply in Japanese
-    // quotes. Accept a mood tag only when the remaining suffix is whitespace
-    // or closing punctuation, so arbitrary markup is preserved.
-    let trimmed = spoken_reply.trim_end();
-    if let Some(tag_start) = trimmed.rfind('<')
-        && let Some(tag_end) = trimmed[tag_start..].find('>')
-        && trimmed[tag_start + tag_end + 1..]
-            .chars()
-            .all(is_expression_tag_suffix)
-        && let Some(expression) =
-            FaceExpression::from_llm_tag(&trimmed[tag_start + 1..tag_start + tag_end])
-    {
-        let mut spoken_reply = trimmed[..tag_start].trim_end().to_owned();
-        spoken_reply.push_str(trimmed[tag_start + tag_end + 1..].trim_start());
-        return (spoken_reply.trim().to_owned(), Some(expression));
-    }
-
     while spoken_reply.contains("  ") {
         spoken_reply = spoken_reply.replace("  ", " ");
     }
@@ -20133,6 +20243,7 @@ fn receive_replies(
                 serde_json::json!({"backend": settings.tts_backend.label(), "backend_route_id": TtsRoute::from_settings(&settings).telemetry_id(), "text_characters": text_characters}),
                 "TTS生成・再生処理を開始しました",
             ));
+            state.obs_captions.prepare_ai(&reply);
             let task = speech_launcher.launch(
                 reply,
                 settings.clone(),
@@ -20207,6 +20318,13 @@ fn monitor_speech(mut state: ResMut<ChatState>, mut events: MessageWriter<AppEve
         },
         None => return,
     };
+    if !matches!(&result, Some(Err(TryRecvError::Empty))) {
+        let played = matches!(&result, Some(Ok(Ok(()))))
+            && (playback_elapsed_ms > 0 || state.speech_playback_announced)
+            && !state.audio_muted
+            && !state.speech_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
+        state.obs_captions.finish_ai(played);
+    }
     match &result {
         Some(Ok(result)) => state.studio.finish_speech(Some(result)),
         Some(Err(TryRecvError::Disconnected)) | None => state.studio.finish_speech(None),
@@ -20404,6 +20522,16 @@ fn monitor_speech(mut state: ResMut<ChatState>, mut events: MessageWriter<AppEve
             }
         }
     }
+}
+
+fn maintain_obs_captions(
+    mut state: ResMut<ChatState>,
+    mut exits: MessageReader<AppExit>,
+) {
+    if exits.read().next().is_some() {
+        state.obs_captions.discard();
+    }
+    state.obs_captions.tick(Instant::now());
 }
 
 fn reset_speech_mouth(state: &ChatState) {
@@ -21234,6 +21362,12 @@ fn monitor_stt(mut state: ResMut<ChatState>, mut events: MessageWriter<AppEvent>
     let draft_changed = state.stt_initial_draft.take().is_some_and(|initial| initial != state.draft);
     let cancelled = state.stt_cancel.take().is_some_and(|flag| flag.load(Ordering::Acquire));
     state.stt_pending = None;
+    let caption_transcript = if cancelled || state.audio_muted {
+        None
+    } else {
+        result.as_ref().ok().and_then(|text| text.as_ref().ok()).map(String::as_str)
+    };
+    state.obs_captions.finish_microphone(caption_transcript);
     state.studio.last_stt_failure = match &result {
         Ok(Err(error)) if error != STT_CANCELLED_ERROR => Some(classify_stt_failure_stage(error)),
         Err(TryRecvError::Disconnected) => Some("worker"),
@@ -21319,6 +21453,7 @@ fn poll_stt_audio_picker(
     };
 
     state.status = "選択したWAVをローカルで文字起こし中…".to_owned();
+    state.obs_captions.prepare_microphone(false);
     state.stt_started_at = Some(Instant::now());
     events.write(AppEvent::new(
         "info",
@@ -23440,7 +23575,7 @@ fn speak(
                     ensure_macos_voice_available(settings.voice.trim())?;
                     settings.voice.trim().to_owned()
                 };
-                let safe_text = text.replace("[[", "［［").replace("]]", "］］");
+                let safe_text = macos_say_safe_text(&text);
                 let utterance = format!("[[pbas {}]]{}", settings.macos_voice_pitch, safe_text);
                 let mut synth = std::process::Command::new("/usr/bin/say");
                 synth
@@ -24390,6 +24525,33 @@ mod settings_tests {
         let (reply, expression) = parse_reply_expression("「テスト成功です。 <neutral>」");
         assert_eq!(reply, "「テスト成功です。」");
         assert_eq!(expression, Some(FaceExpression::Neutral));
+    }
+
+    #[test]
+    fn inline_known_mood_tag_is_removed_without_changing_japanese_reply() {
+        let (reply, expression) =
+            parse_reply_expression("はい、<neutral>\n\n了解しました。何かご用でしょうか？");
+        assert_eq!(reply, "はい、\n\n了解しました。何かご用でしょうか？");
+        assert_eq!(expression, Some(FaceExpression::Neutral));
+        assert_eq!(
+            parse_reply_expression("<happy>こんにちは。<expression>sad</expression>"),
+            ("こんにちは。".to_owned(), Some(FaceExpression::Sad)),
+        );
+    }
+
+    #[test]
+    fn expression_parsing_preserves_math_unknown_tags_and_unclosed_markup() {
+        let text = "x < y、a>b、<neutral-mode>、<x>、<expression>未完";
+        assert_eq!(parse_reply_expression(text), (text.to_owned(), None));
+    }
+
+    #[test]
+    fn native_say_sanitizes_angle_markup_and_external_tuning_without_deleting_text() {
+        assert_eq!(
+            macos_say_safe_text("x < y、a>b、<speak>了解</speak> [[pbas 0]]"),
+            "x ＜ y、a＞b、＜speak＞了解＜/speak＞ ［［pbas 0］］",
+        );
+        assert_eq!(macos_say_safe_text("普通の文です。"), "普通の文です。");
     }
 
     #[test]
