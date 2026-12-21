@@ -13764,7 +13764,7 @@ fn chat_panel(
                                 )
                             ));
                             ui.label(format!(
-                                "RAG_ARCHIVE free: {}",
+                                "Archive disk free: {}",
                                 snapshot.archive_available_bytes.map_or_else(
                                     || "未接続 / 取得できません".to_owned(),
                                     |bytes| format!("{:.1} GiB", bytes as f64 / 1_073_741_824.0)
