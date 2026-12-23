@@ -1,6 +1,10 @@
 use crate::tts_failure::SpeechFailure;
 use std::time::Duration;
 
+pub(crate) const MAX_WAV_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const WAV_SIZE_ERROR: &str = "TTS音声が128 MiBの再生上限を超えています。";
+
+
 pub(crate) fn wav_amplitude_envelope(
     bytes: &[u8],
     interval: Duration,
@@ -27,8 +31,8 @@ fn check_cancel(cancel: &std::sync::atomic::AtomicBool) -> Result<(), SpeechFail
 
 pub(crate) fn parse_wav_layout(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Result<WavLayout, SpeechFailure> {
     check_cancel(cancel)?;
-    if bytes.len() > 128 * 1024 * 1024 {
-        return Err(SpeechFailure::Failed("TTS音声が128 MiBの再生上限を超えています。".to_owned()));
+    if bytes.len() > MAX_WAV_BYTES {
+        return Err(SpeechFailure::Failed(WAV_SIZE_ERROR.to_owned()));
     }
     if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
         return Err(SpeechFailure::Failed("TTS音声がWAV形式ではありません。".to_owned()));
@@ -136,6 +140,7 @@ pub(crate) fn wav_amplitude_envelope_cancellable(
     let frames_per_bucket = ((sample_rate as f64 * interval.as_secs_f64()).round() as usize).max(1);
     let mut envelope = Vec::with_capacity(frames.div_ceil(frames_per_bucket));
     let mut peak = 0.0_f32;
+    let mut has_nonzero_sample = false;
     for bucket_start in (0..frames).step_by(frames_per_bucket) {
         let bucket_end = (bucket_start + frames_per_bucket).min(frames);
         let mut energy = 0.0_f64;
@@ -145,16 +150,9 @@ pub(crate) fn wav_amplitude_envelope_cancellable(
             let base = start + frame * frame_bytes;
             for channel in 0..channels {
                 let at = base + channel * bytes_per_sample;
-                let sample = if format == 1 && bits == 8 {
-                    (bytes[at] as f64 - 128.0) / 128.0
-                } else if format == 1 {
-                    pcm_sample(&bytes[at..at + bytes_per_sample], bits, true)?
-                } else if bits == 32 {
-                    wav_f32_le(&bytes[at..at + 4])? as f64
-                } else {
-                    wav_f64_le(&bytes[at..at + 8])?
-                };
-                let sample = sample.clamp(-1.0, 1.0);
+                let sample = decode_sample_le(&bytes[at..at + bytes_per_sample], format, bits)
+                    .ok_or_else(|| "TTS WAVの音声サンプル形式が不正です。".to_owned())?;
+                has_nonzero_sample |= sample != 0.0;
                 energy += sample * sample;
                 samples += 1;
             }
@@ -163,12 +161,17 @@ pub(crate) fn wav_amplitude_envelope_cancellable(
         peak = peak.max(level);
         envelope.push(level);
     }
-    if peak <= f32::EPSILON {
-        return Err(SpeechFailure::Failed("TTS WAVに有効な音量がありません。".to_owned()));
+    check_cancel(cancel)?;
+    if !has_nonzero_sample {
+        return Err(SpeechFailure::Failed(crate::tts_failure::WAV_EXACT_SILENCE.to_owned()));
     }
-    for (index,level) in envelope.iter_mut().enumerate() {
-        if index % 4096 == 0 { check_cancel(cancel)?; }
-        *level = ((*level / peak - 0.06) / 0.94).clamp(0.0, 1.0);
+    // Very quiet WAVs must still play. Do not magnify negligible audio or
+    // divide by zero if its squared amplitude underflowed.
+    if peak > f32::EPSILON {
+        for (index,level) in envelope.iter_mut().enumerate() {
+            if index % 4096 == 0 { check_cancel(cancel)?; }
+            *level = ((*level / peak - 0.06) / 0.94).clamp(0.0, 1.0);
+        }
     }
     let duration = Duration::from_secs_f64(frames as f64 / sample_rate as f64);
     Ok((envelope, duration))
@@ -202,48 +205,20 @@ fn wav_f64_le(bytes: &[u8]) -> Result<f64, String> {
     Ok(f64::from_le_bytes(raw))
 }
 
-fn pcm_sample(bytes: &[u8], bits: usize, little_endian: bool) -> Result<f64, String> {
-    if bytes.len() != bits.div_ceil(8) {
-        return Err("TTS WAVの音声サンプルが不完全です。".to_owned());
-    }
-    let signed = match bits {
-        8 => *bytes
-            .first()
-            .ok_or_else(|| "TTS WAVの音声サンプルが不完全です。".to_owned())? as i8
-            as i32,
-        16 if little_endian => {
-            let raw: [u8; 2] = bytes
-                .try_into()
-                .map_err(|_| "TTS WAVの音声サンプルが不完全です。".to_owned())?;
-            i16::from_le_bytes(raw) as i32
+/// Shared by the envelope and the actual output callback. The RIFF parser
+/// rejects non-finite float files before either consumer opens a stream.
+pub(crate) fn decode_sample_le(bytes: &[u8], format: u16, bits: usize) -> Option<f64> {
+    let value = match (format, bits, bytes) {
+        (1, 8, [value]) => (f64::from(*value) - 128.0) / 128.0,
+        (1, 16, [a, b]) => f64::from(i16::from_le_bytes([*a, *b])) / 32_768.0,
+        (1, 24, [a, b, c]) => {
+            let sign = if c & 0x80 != 0 { 0xff } else { 0 };
+            f64::from(i32::from_le_bytes([*a, *b, *c, sign])) / 8_388_608.0
         }
-        16 => {
-            let raw: [u8; 2] = bytes
-                .try_into()
-                .map_err(|_| "TTS WAVの音声サンプルが不完全です。".to_owned())?;
-            i16::from_be_bytes(raw) as i32
-        }
-        24 => {
-            let value = if little_endian {
-                (bytes[2] as i32) << 16 | (bytes[1] as i32) << 8 | bytes[0] as i32
-            } else {
-                (bytes[0] as i32) << 16 | (bytes[1] as i32) << 8 | bytes[2] as i32
-            };
-            (value << 8) >> 8
-        }
-        32 if little_endian => {
-            let raw: [u8; 4] = bytes
-                .try_into()
-                .map_err(|_| "TTS WAVの音声サンプルが不完全です。".to_owned())?;
-            i32::from_le_bytes(raw)
-        }
-        32 => {
-            let raw: [u8; 4] = bytes
-                .try_into()
-                .map_err(|_| "TTS WAVの音声サンプルが不完全です。".to_owned())?;
-            i32::from_be_bytes(raw)
-        }
-        _ => return Err("TTS WAVの音声サンプル形式が不正です。".to_owned()),
+        (1, 32, [a, b, c, d]) => f64::from(i32::from_le_bytes([*a, *b, *c, *d])) / 2_147_483_648.0,
+        (3, 32, _) => f64::from(wav_f32_le(bytes).ok()?),
+        (3, 64, _) => wav_f64_le(bytes).ok()?,
+        _ => return None,
     };
-    Ok(signed as f64 / (2.0_f64.powi(bits as i32 - 1)))
+    value.is_finite().then(|| value.clamp(-1.0, 1.0))
 }

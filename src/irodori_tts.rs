@@ -190,6 +190,132 @@ pub(crate) async fn check_model_ready_cancellable(
     model_list_ready(&bytes, model)
 }
 
+fn validate_voice_id(voice: &str) -> Result<&str, SpeechFailure> {
+    let voice = voice.trim();
+    let lower = voice.to_ascii_lowercase();
+    let audio_suffix = [".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aiff", ".aif", ".webm", ".opus", ".aac", ".pcm"]
+        .into_iter().any(|ext| lower.ends_with(ext));
+    if audio_suffix || voice == "." || voice == ".."
+        || !voice.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(SpeechFailure::Failed("Irodori-TTSの試聴では参照音源を開いたり送ったりしません。登録済み音声IDか none を指定してください。".to_owned()));
+    }
+    if voice.is_empty() || voice.len() > 128 {
+        return Err(SpeechFailure::Failed("Irodori-TTSの音声IDを設定してください（Voice Designでは none）。".to_owned()));
+    }
+    Ok(voice)
+}
+
+const VOICE_LIST_LIMIT: usize = 512;
+
+fn parse_voice_ids(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let data: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "Irodori音声一覧の形式が不正です。".to_owned())?;
+    let entries=data.get("data").and_then(serde_json::Value::as_array).ok_or_else(|| "Irodori音声一覧の形式が不正です。".to_owned())?;
+    if entries.len()>VOICE_LIST_LIMIT { return Err("Irodori音声一覧の上限を超えました。".into()); }
+    let mut ids=Vec::new();
+    for entry in entries {
+        let id=entry.get("id").and_then(serde_json::Value::as_str).ok_or_else(|| "Irodori音声一覧の形式が不正です。".to_owned())?;
+        if let Ok(valid)=validate_voice_id(id)
+            && valid==id && valid!="none" {
+            ids.push(valid.to_owned());
+        }
+    }
+    ids.sort();ids.dedup();
+    Ok(ids)
+}
+
+async fn fetch_voice_ids(base_url:&str) -> Result<Vec<String>,String> {
+    let mut url=local_base_url(base_url)?;
+    url.set_path("/v1/audio/voices");
+    let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(10)).build()
+        .map_err(|_| "Irodori音声一覧の準備に失敗しました。".to_owned())?;
+    let stop=Arc::new(AtomicBool::new(false));
+    let response=crate::http_cancel::send(client.get(url),stop.clone()).await
+        .map_err(|_| "Irodori音声一覧に接続できません。".to_owned())?;
+    if !response.status().is_success() { return Err(format!("Irodori音声一覧を取得できません（HTTP {}）。",response.status().as_u16())); }
+    let bytes=crate::http_cancel::read_bounded_body(response,MAX_MODEL_LIST_BYTES,"Irodori音声一覧",stop).await
+        .map_err(|_| "Irodori音声一覧が不正または大きすぎます。".to_owned())?;
+    parse_voice_ids(&bytes)
+}
+
+type VoiceResult=Result<Vec<String>,String>;
+
+/// Session-only, explicitly requested catalogue. A new URL/model invalidates
+/// both results and pending receiver. Never changes the selected voice itself.
+#[derive(Default)]
+pub(crate) struct VoiceCatalogue {
+    scope: Option<(String,String)>,
+    pending: Option<std::sync::Mutex<std::sync::mpsc::Receiver<VoiceResult>>>,
+    pub(crate) result: Option<VoiceResult>,
+}
+impl VoiceCatalogue {
+    pub(crate) fn pending(&self)->bool { self.pending.is_some() }
+    pub(crate) fn poll(&mut self,url:&str,model:&str) {
+        let current=(url.trim().to_owned(),model.trim().to_owned());
+        if self.scope.as_ref()!=Some(&current) {
+            self.scope=Some(current);
+            self.pending=None;
+            self.result=None;
+        }
+        use std::sync::mpsc::TryRecvError;
+        let result=match self.pending.as_ref() {
+            Some(pending)=>pending.lock().map(|rx|rx.try_recv()).unwrap_or(Err(TryRecvError::Disconnected)),
+            None=>return,
+        };
+        match result {
+            Ok(value)=>{self.result=Some(value);self.pending=None;}
+            Err(TryRecvError::Disconnected)=>{self.result=Some(Err("Irodori音声一覧の確認が終了しました。".into()));self.pending=None;}
+            Err(TryRecvError::Empty)=>{}
+        }
+    }
+    fn begin(&mut self, url:&str, model:&str, launch:impl FnOnce(String)->std::sync::mpsc::Receiver<VoiceResult>) {
+        self.poll(url,model);
+        if self.pending.is_some() { return; }
+        self.result=None;
+        self.pending=Some(std::sync::Mutex::new(launch(url.trim().to_owned())));
+    }
+    pub(crate) fn refresh(&mut self,url:&str,model:&str) {
+        self.begin(url,model,|url| {
+            let (tx,rx)=std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result=tokio::runtime::Builder::new_current_thread().enable_all().build()
+                    .map_err(|_| "Irodori音声一覧の準備に失敗しました。".to_owned())
+                    .and_then(|rt|rt.block_on(fetch_voice_ids(&url)));
+                let _=tx.send(result);
+            });
+            rx
+        });
+    }
+}
+
+#[test]
+fn reconcile_v0077_empty_voice_catalogue_changes_only_after_explicit_refresh() {
+    let mut catalogue=VoiceCatalogue::default();
+    let mut selected="kept_voice".to_owned();
+    let url="http://127.0.0.1:8088";
+    catalogue.poll(url,"model");
+    assert!(catalogue.result.is_none());
+    let fake=|body: &[u8]| { let (tx,rx)=std::sync::mpsc::channel(); tx.send(parse_voice_ids(body)).unwrap();rx };
+    catalogue.begin(url,"model",|_| fake(br#"{"data":[]}"#));
+    catalogue.poll(url,"model");
+    assert_eq!(catalogue.result,Some(Ok(vec![])));
+    catalogue.poll(url,"model");
+    assert_eq!(catalogue.result,Some(Ok(vec![])));
+    assert_eq!(selected,"kept_voice");
+    catalogue.begin(url,"model",|_|fake(br#"{"data":[{"id":"new_voice","ref_wav":"/private/fixture.wav"},{"id":"new_voice","ref_latent":"PRIVATE"},{"id":"bad.wav"},{"id":"none"}]}"#));
+    catalogue.poll(url,"model");
+    assert_eq!(catalogue.result.as_ref().unwrap().as_ref().unwrap(), &["new_voice"]);
+    assert_eq!(selected,"kept_voice");
+    let choice=catalogue.result.as_ref().unwrap().as_ref().unwrap()[0].clone();
+    selected=choice;
+    assert_eq!(selected,"new_voice");
+    catalogue.begin(url,"model",|_|fake(br#"{"data":[{"id":"stale"}]}"#));
+    catalogue.poll("http://127.0.0.1:8089","model");
+    assert!(catalogue.result.is_none()&&!catalogue.pending());
+    assert_eq!(selected,"new_voice");
+}
+
 pub async fn synthesize_cancellable(
     base_url: &str,
     model: &str,
@@ -201,13 +327,10 @@ pub async fn synthesize_cancellable(
 ) -> Result<Synthesis, SpeechFailure> {
     let base_url = local_base_url(base_url)?;
     let model = model.trim();
-    let voice = voice.trim();
+    let voice = validate_voice_id(voice)?;
     let caption = caption.trim();
     if model.is_empty() || model.len() > 128 {
         return Err(SpeechFailure::Failed("Irodori-TTSのモデルIDを設定してください。".to_owned()));
-    }
-    if voice.is_empty() || voice.len() > 128 {
-        return Err(SpeechFailure::Failed("Irodori-TTSの音声IDを設定してください（Voice Designでは none）。".to_owned()));
     }
     if caption.chars().count() > MAX_CAPTION_CHARS {
         return Err(SpeechFailure::Failed(format!(
@@ -251,15 +374,7 @@ pub async fn synthesize_cancellable(
     )
     .await
     .map_err(|error| request_error(error, "Irodori-TTSモデル一覧"))?;
-    let models: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "Irodori-TTSモデル一覧の応答形式を読み取れません。".to_owned())?;
-    let loaded = models
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
-        .any(|id| id == model);
+    let loaded = model_list_ready(&bytes, model).map_err(|error| SpeechFailure::Failed(error.message()))?;
     if !loaded {
         return Err(SpeechFailure::Failed(format!(
             "Irodori-TTSモデル「{model}」がlocalhostサーバーで利用可能と確認できません。サーバーのモデルIDと読込状態を確認してください。"
@@ -350,6 +465,73 @@ fn request_error(error: crate::http_cancel::Error, label: &str) -> SpeechFailure
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn irodori_preview_rejects_reference_sources_before_opening_any_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for voice in ["file:///synthetic-reference.wav", "https://example.invalid/ref", "../local.wav", "ref.wav", "data:audio/wav,fixture"] {
+            let result = runtime.block_on(synthesize_cancellable(
+                &base, "model-A", voice, "", 1.0, "fixture", Arc::new(AtomicBool::new(false)),
+            ));
+            let error = result.err().expect("reference input rejected");
+            assert!(error.to_string().contains("参照音源"));
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        }
+        assert_eq!(validate_voice_id("none"), Ok("none"));
+        assert_eq!(validate_voice_id("登録済み_02"), Ok("登録済み_02"));
+    }
+
+    #[test]
+    fn irodori_model_selection_does_not_inherit_same_named_style_from_another_model() {
+        for model in ["model-A", "model-B"] {
+            let request = SpeechRequest {
+                model, input: "fixture", voice: "style-1", speed: 1.0, response_format: "wav",
+                irodori: IrodoriOptions::for_caption("穏やか", Some(CaptionFormat::Style)),
+            };
+            let data = serde_json::to_value(request).unwrap();
+            assert_eq!(data["model"], model);
+            assert_eq!(data["voice"], "style-1");
+            assert_eq!(data["irodori"], json!({"style_caption": "穏やか"}));
+            assert!(data.get("pitch").is_none());
+            assert!(data["irodori"].get("pitch").is_none());
+            assert!(data.get("reference_audio").is_none());
+        }
+    }
+
+    #[test]
+    fn irodori_declared_oversized_model_list_is_rejected_before_body() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(2)),
+                    Err(e) => panic!("fixture accept: {e}"),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            assert!(request.starts_with("GET /v1/models "));
+            while reader.read_line(&mut String::new()).unwrap() > 2 {}
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", MAX_MODEL_LIST_BYTES + 1).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(
+            runtime.block_on(check_model_ready_cancellable(&base, "model-A", Arc::new(AtomicBool::new(false)))),
+            Err(ReadinessError::InvalidResponse)
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn readiness_distinguishes_not_loaded_from_incompatible_model_lists() {

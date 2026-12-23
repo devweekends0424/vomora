@@ -40,7 +40,7 @@ pub mod prelude {
         expressions::{
             BinaryExpression, ClearExpressions, EffectiveExpressionWeight, ExpressionEntityMap,
             ExpressionOverride, ExpressionOverrideSettings, ExpressionOverrideType,
-            ModifyExpressions, SetExpressions,
+            ModifyExpressions, ProceduralBlinkWeight, SetExpressions, ExpressionBlendBudget, cap_blink_overlap, PartnerSpeechWeight,
         },
         first_person::{
             FirstPersonCamera, FirstPersonLayers, FirstPersonRegistry, RequestDisableFirstPerson,
@@ -54,7 +54,7 @@ pub mod prelude {
         node_constraint::{
             AimConstraintDestinations, RollConstraintDestinations, RotationConstraintDestinations,
         },
-        spring_bone::{SpringJointProps, SpringJoints, SpringRoot},
+        spring_bone::{ResetSpringVelocity, SpringJointProps, SpringJoints, SpringRoot, SpringUpdateCount},
     };
 }
 

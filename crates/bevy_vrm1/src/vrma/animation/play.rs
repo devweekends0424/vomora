@@ -1,5 +1,5 @@
 use crate::prelude::ChildSearcher;
-use crate::vrm::spring_bone::{SpringJointState, SpringRoot};
+use crate::vrm::spring_bone::{SpringJointState, SpringRoot, reset_spring_bone_velocities};
 use crate::vrma::VrmAnimationNodeIndex;
 use bevy::animation::{AnimationPlayer, RepeatAnimation};
 use bevy::app::{App, Plugin};
@@ -127,29 +127,6 @@ fn apply_play_vrma(
         node: node_index.0,
         players: targets,
     });
-}
-
-/// Recursively traverses descendants of `entity` to find all [`SpringRoot`] components
-/// and resets the velocity of their [`SpringJointState`]s.
-fn reset_spring_bone_velocities(
-    entity: Entity,
-    spring_roots: &Query<&SpringRoot>,
-    joint_states: &mut Query<&mut SpringJointState>,
-    children: &Query<&Children>,
-) {
-    let Ok(entity_children) = children.get(entity) else {
-        return;
-    };
-    for child in entity_children.into_iter().copied() {
-        if let Ok(root) = spring_roots.get(child) {
-            for &joint in root.joints.iter() {
-                if let Ok(mut state) = joint_states.get_mut(joint) {
-                    state.reset_velocity();
-                }
-            }
-        }
-        reset_spring_bone_velocities(child, spring_roots, joint_states, children);
-    }
 }
 
 fn apply_stop_vrma(

@@ -1,7 +1,7 @@
 use crate::tts_failure::SpeechFailure;
 use std::io::Read;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -21,6 +21,16 @@ pub struct VowelCue {
 pub struct Synthesis {
     pub wav: Vec<u8>,
     pub cues: Vec<VowelCue>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn prepare_playback(
+    synthesis: Synthesis, cancel: &AtomicBool,
+) -> Result<(Vec<u8>, Vec<f32>, Vec<VowelCue>), SpeechFailure> {
+    let (envelope, duration) = crate::wav_audio::wav_amplitude_envelope_cancellable(
+        &synthesis.wav, Duration::from_millis(20), cancel,
+    )?;
+    Ok((synthesis.wav, envelope, align_cues_to_duration(synthesis.cues, duration)))
 }
 
 /// Adjust AudioQuery-derived cue positions to the actual synthesized media
@@ -49,6 +59,12 @@ pub struct SpeakerStyle {
     pub speaker_name: String,
     pub style_name: String,
     pub id: u32,
+}
+
+impl SpeakerStyle {
+    pub(crate) fn selection_label(&self) -> String {
+        format!("{} — {} (ID {})", self.speaker_name, self.style_name, self.id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,6 +117,7 @@ pub async fn synthesize_cancellable(
     output_sampling_rate: u32,
     cancel: Arc<AtomicBool>,
 ) -> Result<Synthesis, SpeechFailure> {
+    ensure_active(&cancel)?;
     let base_url = local_base_url(base_url)?;
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(SpeechFailure::Failed(format!(
@@ -121,11 +138,14 @@ pub async fn synthesize_cancellable(
                 .to_owned()));
     }
 
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(90))
-        .build()
+        .timeout(Duration::from_secs(90));
+    if base_url.host_str().is_some_and(crate::dialogue::loopback_host) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()
         .map_err(|error| format!("VOICEVOXクライアントを準備できません: {error}"))?;
     let mut query_url = base_url
         .join("audio_query")
@@ -152,6 +172,7 @@ pub async fn synthesize_cancellable(
     )
     .await
     .map_err(|error| voicevox_http_error(error, "VOICEVOX音声クエリ", &base_url))?;
+    ensure_active(&cancel)?;
     let mut query: serde_json::Value = serde_json::from_slice(&query_bytes)
         .map_err(|error| format!("VOICEVOX音声クエリを読めません: {error}"))?;
     set_mean_pitch_hz(&mut query, pitch_hz)?;
@@ -172,8 +193,9 @@ pub async fn synthesize_cancellable(
     synthesis_url
         .query_pairs_mut()
         .append_pair("speaker", &speaker.to_string());
-    let wav_response =
+    let wav_response = begin_synthesis(&cancel, || {
         crate::http_cancel::send(client.post(synthesis_url).json(&query), cancel.clone())
+    })?
             .await
             .map_err(|error| voicevox_http_error(error, "VOICEVOX音声合成", &base_url))?;
     let wav_response = reject_async_http_redirect(wav_response, "VOICEVOX音声合成")?;
@@ -190,13 +212,25 @@ pub async fn synthesize_cancellable(
         return Err(SpeechFailure::Failed("VOICEVOX音声が128 MiBを超えています。".to_owned()));
     }
     let wav =
-        crate::http_cancel::read_bounded_body(wav_response, MAX_WAV_BYTES, "VOICEVOX音声", cancel)
+        crate::http_cancel::read_bounded_body(wav_response, MAX_WAV_BYTES, "VOICEVOX音声", cancel.clone())
             .await
             .map_err(|error| voicevox_http_error(error, "VOICEVOX音声", &base_url))?;
+    ensure_active(&cancel)?;
     if wav.get(0..4) != Some(b"RIFF") || wav.get(8..12) != Some(b"WAVE") {
         return Err(SpeechFailure::Failed("VOICEVOXが有効なWAV音声を返しませんでした。".to_owned()));
     }
     Ok(Synthesis { wav, cues })
+}
+
+fn ensure_active(cancel: &AtomicBool) -> Result<(), SpeechFailure> {
+    if cancel.load(Ordering::Acquire) { Err(SpeechFailure::Cancelled(None)) } else { Ok(()) }
+}
+
+fn begin_synthesis<T>(cancel: &AtomicBool, prepare: impl FnOnce() -> T) -> Result<T, SpeechFailure> {
+    // Recheck the shared stop after query processing and before building the
+    // second request. http_cancel::send also checks before the first poll.
+    ensure_active(cancel)?;
+    Ok(prepare())
 }
 
 fn voicevox_http_error(
@@ -310,6 +344,7 @@ pub fn list_styles(base_url: &str) -> Result<Vec<SpeakerStyle>, String> {
     let base_url = local_base_url(base_url)?;
     let endpoint = local_endpoint_label(&base_url);
     let response = reqwest::blocking::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
@@ -510,6 +545,180 @@ fn vowel_index(vowel: &str) -> Option<usize> {
 mod tests {
     use super::{AccentPhrase, AudioQuery, Mora, VowelCue, align_cues_to_duration, vowel_cues};
     use std::time::Duration;
+
+    fn read_request(listener: &std::net::TcpListener) -> (std::net::TcpStream, String, Vec<u8>) {
+        use std::io::{BufRead, BufReader, Read};
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("fixture accept: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (reader.into_inner(), request, body)
+    }
+
+    fn respond(mut stream: std::net::TcpStream, status: &str, json: &str) {
+        use std::io::Write;
+        write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
+    }
+
+    fn loopback_listener() -> (std::net::TcpListener, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        (listener, addr)
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    const QUERY_RESPONSE: &str = r#"{"accentPhrases":[{"moras":[{"vowel":"a","vowel_length":0.1,"pitch":5.5}],"pause_mora":null}],"prePhonemeLength":0.08,"postPhonemeLength":0.09,"speedScale":1.0,"volumeScale":0.8}"#;
+
+    #[test]
+    fn voicevox_inventory_does_not_prove_synthesis_and_retains_exact_style_and_parameters() {
+        let (listener, addr) = loopback_listener();
+        let server = std::thread::spawn(move || {
+            let (stream, path, _) = read_request(&listener);
+            assert!(path.starts_with("GET /speakers "));
+            respond(stream, "200 OK", r#"[{"name":"same","styles":[{"name":"default","id":17},{"name":"default","id":28}]}]"#);
+            let (stream, path, _) = read_request(&listener);
+            assert!(path.starts_with("POST /audio_query?") && path.contains("speaker=28"));
+            respond(stream, "200 OK", QUERY_RESPONSE);
+            let (stream, path, body) = read_request(&listener);
+            assert!(path.starts_with("POST /synthesis?speaker=28 "));
+            let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(params["speedScale"], 1.25);
+            assert_eq!(params["volumeScale"], 0.8);
+            assert_eq!(params["prePhonemeLength"], 0.08);
+            assert_eq!(params["outputSamplingRate"], 48000);
+            respond(stream, "503 Service Unavailable", "{}");
+        });
+        let styles = super::list_styles(&addr).unwrap();
+        assert_eq!(styles.iter().map(|style| style.id).collect::<Vec<_>>(), [17, 28]);
+        assert_ne!(styles[0].selection_label(), styles[1].selection_label());
+        let error = test_runtime().block_on(super::synthesize_cancellable(
+            &addr, "fixture", 28, 1.25, 0.0, 220.0, 48_000,
+            std::sync::Arc::new(super::AtomicBool::new(false)),
+        )).unwrap_err();
+        assert!(error.to_string().contains("503"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn voicevox_invalid_selected_id_never_retries_with_a_different_speaker() {
+        let (listener, addr) = loopback_listener();
+        let server = std::thread::spawn(move || {
+            let (stream, path, _) = read_request(&listener);
+            assert!(path.starts_with("POST /audio_query?") && path.contains("speaker=9703"));
+            respond(stream, "422 Unprocessable Entity", "{}");
+            let limit = std::time::Instant::now() + Duration::from_millis(80);
+            while std::time::Instant::now() < limit {
+                assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let error = test_runtime().block_on(super::synthesize_cancellable(
+            &addr, "fixture", 9703, 1.0, 0.0, 220.0, 24_000,
+            std::sync::Arc::new(super::AtomicBool::new(false)),
+        )).unwrap_err();
+        assert!(error.to_string().contains("話者ID") && error.to_string().contains("422"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn voicevox_cancel_after_query_prevents_preparing_the_synthesis_request() {
+        let cancel = super::AtomicBool::new(true);
+        let result = super::begin_synthesis(&cancel, || -> () { panic!("must not prepare or send") });
+        assert_eq!(result, Err(super::SpeechFailure::Cancelled(None)));
+        cancel.store(false, super::Ordering::Release);
+        assert_eq!(super::begin_synthesis(&cancel, || 17), Ok(17));
+    }
+
+    #[test]
+    fn voicevox_cancel_during_query_response_never_posts_synthesis() {
+        let (listener, addr) = loopback_listener();
+        let cancel = std::sync::Arc::new(super::AtomicBool::new(false));
+        let server_cancel = cancel.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, path, _) = read_request(&listener);
+            assert!(path.starts_with("POST /audio_query?"));
+            server_cancel.store(true, super::Ordering::Release);
+            respond(stream, "200 OK", QUERY_RESPONSE);
+            let limit = std::time::Instant::now() + Duration::from_millis(80);
+            while std::time::Instant::now() < limit {
+                assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let result = test_runtime().block_on(super::synthesize_cancellable(
+            &addr, "fixture", 17, 1.0, 0.0, 220.0, 24_000, cancel,
+        ));
+        assert!(matches!(result, Err(super::SpeechFailure::Cancelled(None))));
+        server.join().unwrap();
+    }
+
+    fn mono_wav(format: u16, bits: u16, sample_bytes: &[u8]) -> Vec<u8> {
+        let block = bits / 8;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + sample_bytes.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(format.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(24_000_u32.to_le_bytes());
+        wav.extend((24_000_u32 * u32::from(block)).to_le_bytes());
+        wav.extend(block.to_le_bytes());
+        wav.extend(bits.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((sample_bytes.len() as u32).to_le_bytes());
+        wav.extend(sample_bytes);
+        wav
+    }
+
+    #[test]
+    fn voicevox_true_silence_is_distinct_from_a_quiet_or_invalid_wav_at_playback_preparation() {
+        use crate::tts_failure::{WAV_EXACT_SILENCE, classify_speech_failure_category};
+        let cancel = super::AtomicBool::new(false);
+        let preparation = |wav| super::prepare_playback(super::Synthesis { wav, cues: Vec::new() }, &cancel);
+        for bytes in [mono_wav(1, 16, &[0, 0]), mono_wav(3, 64, &(-0.0_f64).to_le_bytes())] {
+            let result = preparation(bytes);
+            assert_eq!(result.unwrap_err(), super::SpeechFailure::Failed(WAV_EXACT_SILENCE.into()));
+        }
+        assert_eq!(classify_speech_failure_category(WAV_EXACT_SILENCE), "audio_silent");
+        for bytes in [
+            mono_wav(1, 32, &1_i32.to_le_bytes()),
+            mono_wav(3, 32, &f32::MIN_POSITIVE.to_le_bytes()),
+            mono_wav(3, 64, &f64::MIN_POSITIVE.to_le_bytes()),
+        ] {
+            let (at_output, _, _) = preparation(bytes.clone()).unwrap();
+            assert_eq!(at_output, bytes);
+        }
+        for bytes in [mono_wav(1, 16, &[]), mono_wav(3, 32, &f32::NAN.to_le_bytes()), b"not-wav".to_vec()] {
+            assert_ne!(preparation(bytes).unwrap_err(), super::SpeechFailure::Failed(WAV_EXACT_SILENCE.into()));
+        }
+    }
 
     fn voicevox_query() -> AudioQuery {
         AudioQuery {

@@ -1,0 +1,5 @@
+case	route_class	provenance	common_clock_basis	app_first_callback_ms	external_first_acoustic_onset_ms	stop_request_ms	app_stop_ack_ms	external_last_acoustic_tail_ms	verdict
+V-0645-built-in	built_in	unmeasured	unknown	null	null	null	null	null	HOLD_NO_PHYSICAL_MEASUREMENT
+V-0645-bluetooth	bluetooth	unmeasured	unknown	null	null	null	null	null	HOLD_NO_PHYSICAL_MEASUREMENT
+V-0646-built-in	built_in	unmeasured	unknown	null	null	null	null	null	HOLD_NO_PHYSICAL_MEASUREMENT
+V-0646-bluetooth	bluetooth	unmeasured	unknown	null	null	null	null	null	HOLD_NO_PHYSICAL_MEASUREMENT

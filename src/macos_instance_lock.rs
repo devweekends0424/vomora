@@ -7,6 +7,17 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const APP_BUNDLE_ID: &str = "org.example.aivtuberpreview";
 
+fn instance_lock_path() -> Option<PathBuf> {
+    Some(crate::settings_storage::config_path()?.with_file_name(".instance.lock"))
+}
+
+fn process_scope(namespace: Option<&str>) -> (String, bool) {
+    match namespace {
+        Some(namespace) => (format!("{APP_BUNDLE_ID}.{namespace}"), false),
+        None => (APP_BUNDLE_ID.to_owned(), true),
+    }
+}
+
 #[derive(serde::Serialize)]
 pub(crate) struct RunningBundleProcess {
     pub(crate) pid: libc::pid_t,
@@ -40,16 +51,13 @@ impl InstanceLock {
                 .collect::<Vec<_>>()
                 .join("; ");
             return Err(format!(
-                "別のAIVTuberがすでに起動しています ({details})。既存のウィンドウをご利用ください。"
+                "別のvomoraがすでに起動しています ({details})。既存のウィンドウをご利用ください。"
             ));
         }
 
-        let home = std::env::var_os("HOME")
+        let path = instance_lock_path()
             .ok_or_else(|| "ホームディレクトリを特定できません。".to_owned())?;
-        let directory = PathBuf::from(home).join("Library/Application Support/AIVTuber Public Preview");
-        fs::create_dir_all(&directory)
-            .map_err(|error| format!("単一起動ロックの保存先を準備できません: {error}"))?;
-        Self::acquire_path(&directory.join(".instance.lock"))
+        Self::acquire_path(&path)
     }
 
     fn acquire_path(path: &Path) -> Result<Self, String> {
@@ -74,7 +82,7 @@ impl InstanceLock {
 
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {
-            Err("別のAIVTuberがすでに起動しています。既存のウィンドウをご利用ください。".to_owned())
+            Err("別のvomoraがすでに起動しています。既存のウィンドウをご利用ください。".to_owned())
         } else {
             Err(format!("単一起動ロックを取得できません: {error}"))
         }
@@ -85,7 +93,8 @@ pub(crate) fn other_running_bundle_processes() -> Result<Vec<RunningBundleProces
     use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::NSString;
 
-    let bundle_identifier = NSString::from_str(APP_BUNDLE_ID);
+    let (bundle_id, include_legacy_scan) = process_scope(crate::settings_storage::instance_namespace());
+    let bundle_identifier = NSString::from_str(&bundle_id);
     let applications =
         NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_identifier);
     let current_pid = std::process::id() as libc::pid_t;
@@ -118,6 +127,14 @@ pub(crate) fn other_running_bundle_processes() -> Result<Vec<RunningBundleProces
                 executable_path,
             },
         );
+    }
+
+    if !include_legacy_scan {
+        // An explicitly namespaced candidate uses its own Launch Services
+        // identity and a cooperating lock in its own data directory.
+        let mut processes: Vec<_> = other_processes.into_values().collect();
+        processes.sort_unstable_by_key(|process| process.pid);
+        return Ok(processes);
     }
 
     // Launch Services may omit older or unregistered bundles. Cross-check
@@ -175,12 +192,9 @@ pub(crate) fn other_running_bundle_processes() -> Result<Vec<RunningBundleProces
 /// `held` is positive evidence that a cooperating app instance is alive;
 /// `available` or `missing` cannot rule out a legacy app that predates flock.
 pub(crate) fn inspect_instance_lock() -> &'static str {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(path) = instance_lock_path() else {
         return "unknown";
     };
-    let path = PathBuf::from(home)
-        .join("Library/Application Support/AIVTuber Public Preview")
-        .join(".instance.lock");
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return "missing",
@@ -258,4 +272,14 @@ mod tests {
         );
         assert!(other_running_process_ids(700, [700, -1]).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_named_build_has_own_bundle_scope_and_no_legacy_scan() {
+    assert_eq!(process_scope(None), (APP_BUNDLE_ID.to_owned(), true));
+    assert_eq!(
+        process_scope(Some("latency-test")),
+        ("org.example.aivtuberpreview.latency-test".to_owned(), false),
+    );
 }

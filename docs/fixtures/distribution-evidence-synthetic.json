@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "allowed_expressions": ["MIT", "MIT OR Apache-2.0"],
+  "baseline_direct": [
+    {"package": "synthetic-dependency", "version": "1.0", "license": "MIT"}
+  ],
+  "candidate_direct": [
+    {"package": "synthetic-dependency", "version": "1.0", "license": "MIT AND Apache-2.0"}
+  ],
+  "font_assets": [
+    {"asset": "synthetic-font", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  ],
+  "font_receipts": [],
+  "vrm_assets": [
+    {"asset": "synthetic-avatar", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  ],
+  "vrm_redistribution_receipts": [
+    {"asset": "synthetic-avatar", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "permission": "unknown", "notice": null}
+  ]
+}

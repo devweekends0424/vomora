@@ -1,0 +1,3 @@
+{"component":"latency","event":"reply_latency","details":{"outcome":"speech_failed","model_outcome":"accepted","clock_scope":"no_interruption_observed","start_to_terminal_ms":0,"submit_to_model_terminal_ms":15,"accepted_model_attempt":2,"accepted_model_attempt_to_candidate_ms":10}}
+{"component":"latency","event":"reply_latency","details":{"outcome":"reply_failed","tts_route":"macos_say","start_to_terminal_ms":40}}
+{"component":"latency","event":"reply_latency","details":{"outcome":"speech_failed","model_outcome":"accepted","clock_scope":"no_interruption_observed","start_to_terminal_ms":null,"submit_to_model_terminal_ms":null}}

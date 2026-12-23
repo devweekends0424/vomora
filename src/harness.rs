@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
+const FIXTURE_SAFE_TTS_FAILURE_STATUS: &str =
+    "読み上げに失敗しました。音声設定を確認してから、必要なら手動で音声テストを行ってください。";
+
 /// Deterministic linearly interpolated percentile for bounded runtime samples.
 /// Returns `None` for invalid input rather than hiding telemetry corruption.
 pub(crate) fn percentile(values: &mut [f32], quantile: f32) -> Option<f32> {
@@ -523,6 +526,10 @@ fn run_production_tts_checks() -> Vec<ProductionTtsCheck> {
                     speech_text_characters: Some(5),
                     speech_amplitude: amplitude.clone(),
                     speech_vowel: vowel.clone(),
+                    // Simulate the callback clock, not audible playback.
+                    speech_playback_elapsed_ms: Arc::new(AtomicU32::new(
+                        if scenario == "completed" { 1 } else { 0 },
+                    )),
                     speech_started_at: Some(Instant::now()),
                     ..ChatState::default()
                 })
@@ -557,8 +564,10 @@ fn run_production_tts_checks() -> Vec<ProductionTtsCheck> {
                 || (cancel_reason_recorded == Some(true)
                     && cancel_result_observed_latency_recorded == Some(true));
             let terminal_state = match scenario {
-                "completed" if state.status == "読み上げ完了。" => "completed",
-                "failed" if state.status == "fixture synthesis failure" => "failed",
+                "completed" if state.status == crate::tts_failure::SPEECH_CALLBACK_ENDED => {
+                    "completed"
+                }
+                "failed" if state.status == FIXTURE_SAFE_TTS_FAILURE_STATUS => "failed",
                 "cancelled" if state.status == "読み上げを中止しました。" => {
                     "cancelled"
                 }
@@ -592,7 +601,7 @@ fn run_production_tts_checks() -> Vec<ProductionTtsCheck> {
 
 fn run_production_bgm_stop_check() -> ProductionBgmStopCheck {
     let (sender, receiver) = mpsc::channel();
-    let _ = sender.send(Ok(()));
+    let _ = sender.send(crate::bgm_route::WorkerResult::Ended(crate::bgm_route::End::ReleasedAfterStop));
     drop(sender);
     let mut bgm_state = BgmState::default();
     bgm_state.stop = Some(Arc::new(AtomicBool::new(true)));
@@ -602,6 +611,7 @@ fn run_production_bgm_stop_check() -> ProductionBgmStopCheck {
     let mut app = App::new();
     app.add_message::<AppEvent>()
         .insert_resource(bgm_state)
+        .insert_resource(ChatState::default())
         .insert_resource(AppEventCapture::default())
         .add_systems(Update, (poll_bgm_playback, capture_app_events).chain());
     app.update();
@@ -861,6 +871,10 @@ mod tests {
         trim_spring_diagnostic_samples, update_idle_breathing,
         write_resource_incident_report_in_directory,
     };
+    #[cfg(target_os = "macos")]
+    use crate::{obs_captions::ObsCaptions, audio_output, can_start_voice_diagnostic, can_submit_draft, request_speech_cancel, tts_failure};
+    #[cfg(target_os = "macos")]
+    use std::{fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
     use bevy::prelude::{
         ChildOf, GlobalTransform, IntoScheduleConfigs, MinimalPlugins, Time, Transform,
     };
@@ -911,12 +925,13 @@ mod tests {
     fn microphone_capture_buffer_enforces_byte_cap_and_stops_appending() {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let exceeded = AtomicBool::new(false);
-        push_input_samples(&[0.25_f32, -0.25], &samples, usize::MAX, 3, &exceeded);
+        let now = std::time::Instant::now();
+        push_input_samples(&[0.25_f32, -0.25], &samples, usize::MAX, 3, &exceeded, Some(now + Duration::from_secs(1)), || now);
         assert_eq!(samples.lock().unwrap().as_slice(), &[0.25, -0.25]);
-        push_input_samples(&[0.5_f32, -0.5], &samples, usize::MAX, 3, &exceeded);
+        push_input_samples(&[0.5_f32, -0.5], &samples, usize::MAX, 3, &exceeded, Some(now + Duration::from_secs(1)), || now);
         assert!(exceeded.load(Ordering::Relaxed));
         assert_eq!(samples.lock().unwrap().as_slice(), &[0.25, -0.25]);
-        push_input_samples(&[0.75_f32], &samples, usize::MAX, 3, &exceeded);
+        push_input_samples(&[0.75_f32], &samples, usize::MAX, 3, &exceeded, Some(now + Duration::from_secs(1)), || now);
         assert_eq!(samples.lock().unwrap().as_slice(), &[0.25, -0.25]);
         assert_eq!(MAX_MICROPHONE_CAPTURE_BYTES, 32 * 1024 * 1024);
     }
@@ -1026,6 +1041,7 @@ mod tests {
         assert_eq!(first["plays_audio"], false);
         assert_eq!(first["measures_wall_clock_latency"], false);
         assert!(first["scenarios"].as_array().is_some());
+        assert_eq!(first["production_bgm_stop_observer"]["passed"], true);
         assert_eq!(
             first["tts_error_display_checks"].as_array().unwrap().len(),
             5
@@ -1063,7 +1079,6 @@ mod tests {
                     llm_cancel: Some(Arc::new(AtomicBool::new(true))),
                     llm_cancel_reason: reason,
                     llm_started_at: Some(Instant::now()),
-                    llm_cancel_waits_for_sync_model_load: true,
                     ..Default::default()
                 })
                 .insert_resource(AppSettings::default())
@@ -1073,12 +1088,12 @@ mod tests {
                 .add_systems(Update, receive_replies);
             app.update();
             let state = app.world().resource::<ChatState>();
-            assert_eq!(state.status, reason.unwrap_or("回答を中止しました。"));
+            assert_eq!(state.status, reason.unwrap_or("回答を中止し、端末側の処理が終了しました。"));
             assert!(state.messages.is_empty());
             assert!(state.speech_pending.is_none());
             assert!(state.pending.is_none() && state.llm_cancel.is_none());
             assert!(state.llm_started_at.is_none() && state.last_llm_latency_ms.is_some());
-            assert!(!state.llm_cancel_waits_for_sync_model_load);
+            assert!(state.pending_reply_latency.is_none());
             assert_eq!(app.world().resource::<AvatarExpression>().selected, crate::FaceExpression::Neutral);
         }
     }
@@ -1127,8 +1142,9 @@ mod tests {
                 .add_systems(Update, crate::monitor_stt);
             app.update();
             let state = app.world().resource::<ChatState>();
-            assert_eq!(state.draft, if cancel || edited { draft } else { "認識候補" });
-            assert_eq!(state.transcript_candidate.as_deref(), (edited && !cancel).then_some("認識候補"));
+            assert_eq!(state.draft, draft);
+            assert_eq!(crate::draft_for_submission(state), draft);
+            assert_eq!(state.transcript_candidate.as_deref(), (!cancel).then_some("認識候補"));
             assert!(state.stt_pending.is_none() && state.stt_cancel.is_none());
             assert!(state.stt_initial_draft.is_none() && state.last_stt_latency_ms.is_some());
             assert!(state.pending.is_none());
@@ -1154,9 +1170,10 @@ mod tests {
         let exceeded = AtomicBool::new(false);
         let limit = crate::recording_sample_limit(Duration::from_millis(2), 1_000, 2).unwrap();
         assert_eq!(limit, 4);
-        push_input_samples(&[0.1_f32,0.2], &data, limit, 8, &exceeded);
-        push_input_samples(&[0.3_f32,0.4,0.5,0.6], &data, limit, 8, &exceeded);
-        push_input_samples(&[0.7_f32,0.8], &data, limit, 8, &exceeded);
+        let now = std::time::Instant::now();
+        push_input_samples(&[0.1_f32,0.2], &data, limit, 8, &exceeded, Some(now + Duration::from_secs(1)), || now);
+        push_input_samples(&[0.3_f32,0.4,0.5,0.6], &data, limit, 8, &exceeded, Some(now + Duration::from_secs(1)), || now);
+        push_input_samples(&[0.7_f32,0.8], &data, limit, 8, &exceeded, Some(now + Duration::from_secs(1)), || now);
         assert_eq!(data.lock().unwrap().as_slice(), &[0.1,0.2,0.3,0.4]);
         assert!(!exceeded.load(Ordering::Relaxed));
         assert!(crate::recording_sample_limit(Duration::from_secs(15), 384_000, 32).is_err());
@@ -1243,8 +1260,10 @@ mod tests {
                 .insert_resource(SpeechTaskLauncher(Arc::new(move |_, _, _, _, _| {
                     counter.fetch_add(1, Ordering::Relaxed);
                     crate::SpeechTask {
+                        stages: std::sync::Arc::new(crate::speech_stage_timing::Stages::new(std::time::Instant::now())),
                         receiver: mpsc::channel().1,
                         cancel: Arc::new(AtomicBool::new(false)),
+                        pinned_output: Default::default(),
                     }
                 })))
                 .add_systems(Update, receive_replies);
@@ -1299,16 +1318,112 @@ mod tests {
         let diagnostic = crate::drain_program_stderr(input).join().unwrap();
         assert_eq!(diagnostic.len(), 800);
         let (tx,rx) = mpsc::channel();
-        tx.send(Err("停止を確認できません".to_owned())).unwrap();
+        tx.send(crate::bgm_route::WorkerResult::ReleaseUnconfirmed(Box::new(|| false))).ok().unwrap();
         let mut bgm = BgmState::default();
         bgm.result = Some(Mutex::new(rx));
         bgm.stop = Some(Arc::new(AtomicBool::new(true)));
         let mut app = App::new();
-        app.add_message::<AppEvent>().insert_resource(bgm).add_systems(Update, crate::poll_bgm_playback);
+        app.add_message::<AppEvent>()
+            .insert_resource(bgm)
+            .insert_resource(ChatState::default())
+            .add_systems(Update, crate::poll_bgm_playback);
         app.update();
         let bgm = app.world().resource::<BgmState>();
-        assert_eq!(bgm.status, "停止を確認できません");
+        assert_eq!(bgm.status, crate::bgm_route::STOP_UNCONFIRMED);
+        assert!(!bgm.ready_for_manual_play());
         assert!(bgm.result.is_none());
+    }
+
+    #[test]
+    fn bgm_late_stop_does_not_turn_a_queued_completion_into_a_stop_ack() {
+        use crate::bgm_route::{End, WorkerResult};
+        let (tx, rx) = mpsc::channel();
+        tx.send(WorkerResult::Ended(End::Completed)).ok().unwrap();
+        let mut bgm = BgmState::default();
+        bgm.result = Some(Mutex::new(rx));
+        bgm.stop = Some(Arc::new(AtomicBool::new(false)));
+        assert!(crate::request_bgm_stop(&mut bgm, "fixture_late"));
+        let mut app = App::new();
+        app.add_message::<AppEvent>().insert_resource(bgm).insert_resource(ChatState::default())
+            .init_resource::<AppEventCapture>()
+            .add_systems(Update, (poll_bgm_playback, capture_app_events).chain());
+        app.update();
+        assert!(app.world().resource::<BgmState>().ready_for_manual_play());
+        let events = &app.world().resource::<AppEventCapture>().0;
+        assert!(events.iter().any(|e| e.event == "bgm_completed"));
+        assert!(!events.iter().any(|e| e.event == "bgm_stopped"));
+    }
+
+    #[test]
+    fn bgm_ducking_uses_output_not_synthesis_or_microphone_and_bgm_stop_preserves_tts() {
+        let (mic_tx, mic_rx) = mpsc::channel();
+        mic_tx.send(Ok(0.95)).unwrap();
+        let (_voice_tx, voice_rx) = mpsc::channel();
+        let mut chat = ChatState {
+            microphone_probe_pending: Some(Mutex::new(mic_rx)),
+            speech_pending: Some(Mutex::new(voice_rx)),
+            speech_cancel: Some(Arc::new(AtomicBool::new(false))),
+            ..ChatState::default()
+        };
+        chat.speech_amplitude.store(0.95_f32.to_bits(), Ordering::Relaxed);
+        assert!(!crate::bgm_speech_is_playing(&chat));
+        chat.speech_playback_elapsed_ms.store(28, Ordering::Relaxed);
+        assert!(crate::bgm_speech_is_playing(&chat));
+        let mut bgm = BgmState::default();
+        bgm.stop = Some(Arc::new(AtomicBool::new(false)));
+        assert!(crate::request_bgm_stop(&mut bgm, "fixture_bgm_only"));
+        assert!(crate::bgm_speech_is_playing(&chat));
+        assert_eq!(chat.speech_playback_elapsed_ms.load(Ordering::Relaxed), 28);
+        assert!(!chat.speech_cancel.as_ref().unwrap().load(Ordering::Acquire));
+        chat.speech_pending = None;
+        assert!(!crate::bgm_speech_is_playing(&chat));
+    }
+
+    #[test]
+    fn bgm_unmute_never_starts_another_player_even_after_release() {
+        let mut chat = ChatState::default();
+        let mut settings = AppSettings::default();
+        let mut bgm = BgmState::default();
+        let stopped = Arc::new(AtomicBool::new(false));
+        bgm.stop = Some(stopped.clone());
+        assert!(crate::apply_audio_mute(&mut chat, &mut settings, &mut bgm, true, |_| Ok(())).1);
+        assert!(!crate::apply_audio_mute(&mut chat, &mut settings, &mut bgm, false, |_| Ok(())).1);
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(!bgm.ready_for_manual_play());
+        bgm.stop = None; // owned player is now released
+        assert!(!crate::apply_audio_mute(&mut chat, &mut settings, &mut bgm, false, |_| Ok(())).1);
+        assert!(bgm.ready_for_manual_play());
+        assert!(bgm.worker.is_none());
+        assert!(bgm.active_gain.is_none());
+    }
+
+    #[test]
+    fn bgm_waits_for_owned_player_release_and_never_autoplays_successor() {
+        use crate::bgm_route::WorkerResult;
+        let (tx, rx) = mpsc::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let probe = released.clone();
+        tx.send(WorkerResult::ReleaseUnconfirmed(Box::new(move || probe.load(Ordering::Acquire)))).ok().unwrap();
+        let mut bgm = BgmState::default();
+        bgm.result = Some(Mutex::new(rx));
+        bgm.stop = Some(Arc::new(AtomicBool::new(true)));
+        let mut app = App::new();
+        app.add_message::<AppEvent>().insert_resource(bgm).insert_resource(ChatState::default())
+            .init_resource::<AppEventCapture>()
+            .add_systems(Update, (poll_bgm_playback, capture_app_events).chain());
+        app.update();
+        app.update();
+        assert!(!app.world().resource::<BgmState>().ready_for_manual_play());
+        released.store(true, Ordering::Release);
+        app.update();
+        app.update();
+        let bgm = app.world().resource::<BgmState>();
+        assert!(bgm.ready_for_manual_play());
+        assert!(bgm.worker.is_none());
+        assert!(tx.send(WorkerResult::Failed("late old track".into())).is_err());
+        let events = &app.world().resource::<AppEventCapture>().0;
+        assert!(events.iter().any(|e| e.event == "bgm_release_confirmed"));
+        assert!(!events.iter().any(|e| matches!(e.event, "bgm_started" | "bgm_stopped")));
     }
 
     #[test]
@@ -1328,11 +1443,17 @@ mod tests {
     #[test]
     fn production_chat_keeps_only_accepted_turns_and_restores_unedited_drafts() {
         let mut state = ChatState::default();
+        let target = crate::conversation_target(&AppSettings::default());
+        crate::select_conversation(&mut state, target.clone());
         for (draft, accepted) in [("",false), ("次",false), ("",true)] {
             state.draft = draft.into();
-            state.pending_user_message = Some(ChatMessage { role: "user", text: "依頼".into() });
-            crate::finish_pending_user_message(&mut state, accepted);
-            assert_eq!(state.messages.len(), usize::from(accepted));
+            state.pending_user_message = Some(ChatMessage { requested_model: None, role: "user", text: "依頼".into() });
+            if accepted {
+                assert!(crate::commit_pending_history(&mut state, Some(target.clone()), "返信".into(), None).is_some());
+            } else {
+                crate::recover_failed_pending_turn(&mut state, Some(&target), &target, crate::RetryDraftReason::TimedOut);
+            }
+            assert_eq!(state.messages.len(), 2 * usize::from(accepted));
             assert!(state.pending_user_message.is_none());
             assert_eq!(state.draft, if !accepted && draft.is_empty() { "依頼" } else { draft });
         }
@@ -1344,7 +1465,7 @@ mod tests {
         let first = settings.active_persona_profile_id.clone();
         let mut state = ChatState::default();
         crate::select_conversation(&mut state, crate::conversation_target(&settings));
-        state.messages.push(ChatMessage { role: "user", text: "最初の会話".into() });
+        state.messages.push(ChatMessage { requested_model: None, role: "user", text: "最初の会話".into() });
         state.draft = "編集中".into();
         state.transcript_candidate = Some("候補".into());
         settings.persona_profiles.push(crate::PersonaProfile { id: "second".into(), ..Default::default() });
@@ -1376,9 +1497,9 @@ mod tests {
         let mut settings: AppSettings = serde_json::from_str(r#"{"llm_provider":"mlx_lm_server","openai_compatible_url":"http://127.0.0.1:8191/v1"}"#).unwrap();
         crate::migrate_mlx_lm_url(&mut settings);
         settings.openai_compatible_url = "https://example.test/v1".into();
-        assert_eq!(crate::conversation_target(&settings).endpoint, "http://127.0.0.1:8191/v1");
+        assert_eq!(crate::conversation_target(&settings).endpoint, "http://127.0.0.1:8191/v1/chat/completions");
         settings.llm_provider = crate::LlmProvider::OpenAiCompatible;
-        assert_eq!(crate::conversation_target(&settings).endpoint, "https://example.test/v1");
+        assert_eq!(crate::conversation_target(&settings).endpoint, "https://example.test/v1/chat/completions");
         let count = std::sync::atomic::AtomicU32::new(0);
         let start = Instant::now();
         assert!(crate::claim_llm_attempt(&count, start - crate::TOTAL_LLM_TIMEOUT).is_err());
@@ -1565,6 +1686,75 @@ mod tests {
     }
 
     #[test]
+    fn production_llm_reply_stays_with_dispatch_history_after_provider_switch() {
+        let a = AppSettings { llm_provider: crate::LlmProvider::Ollama, model: "A".into(), ..AppSettings::default() };
+        let b = AppSettings { llm_provider: crate::LlmProvider::OpenAiCompatible, model: "B".into(), ..a.clone() };
+        let origin = crate::conversation_target(&a);
+        let current = crate::conversation_target(&b);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(GuardedReply { text: "元への応答".into(), status: JapaneseGuardStatus::InitialAccepted })).unwrap();
+        let mut state = ChatState::default();
+        crate::select_conversation(&mut state, origin.clone());
+        state.messages.push(ChatMessage { requested_model: None, role: "user", text: "前の質問".into() });
+        state.messages.push(ChatMessage { requested_model: None, role: "assistant", text: "元の履歴".into() });
+        state.pending_user_message = Some(ChatMessage { requested_model: None, role: "user", text: "元への質問".into() });
+        state.pending_history_target = Some(origin.clone());
+        state.pending = Some(Mutex::new(rx));
+        crate::select_conversation(&mut state, current);
+        state.messages.push(ChatMessage { requested_model: None, role: "user", text: "現在の履歴".into() });
+        let mut app = App::new();
+        app.add_message::<AppEvent>().insert_resource(state).insert_resource(b)
+            .insert_resource(ResourceSafetyState::default()).insert_resource(AvatarExpression::default())
+            .insert_resource(SpeechTaskLauncher(Arc::new(|_, _, _, _, _| panic!("hidden reply must not launch speech")))).add_systems(Update, receive_replies);
+        app.update();
+        let mut state = app.world_mut().resource_mut::<ChatState>();
+        assert!(!state.audio_muted && state.speech_pending.is_none());
+        assert_eq!(state.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["現在の履歴"]);
+        assert!(state.pending_user_message.is_none() && state.pending_history_target.is_none());
+        crate::select_conversation(&mut state, origin);
+        assert_eq!(state.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["前の質問", "元の履歴", "元への質問", "元への応答"]);
+    }
+
+    #[test]
+    fn production_reanswer_replaces_only_latest_answer_and_preserves_draft_on_success_or_failure() {
+        for succeeds in [false, true] {
+            let settings = AppSettings::default();
+            let target = crate::conversation_target(&settings);
+            let mut state = ChatState { draft: "入力中の文".into(), audio_muted: true, ..Default::default() };
+            crate::select_conversation(&mut state, target.clone());
+            state.messages = vec![
+                ChatMessage { requested_model: None, role: "user", text: "同じ質問".into() },
+                ChatMessage { requested_model: None, role: "assistant", text: "元の回答".into() },
+            ];
+            let pair = crate::last_completed_pair(&state.messages).unwrap();
+            let outgoing = crate::chat_request_history(&mut state, target, pair.user.clone(), Some(pair));
+            assert_eq!(outgoing.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["同じ質問"]);
+            assert_eq!(state.messages[1].text, "元の回答");
+            assert!(state.pending_user_message.is_none());
+            let (tx, rx) = mpsc::channel();
+            state.pending = Some(Mutex::new(rx));
+            let result = if succeeds {
+                Ok(GuardedReply { text: "新しい回答".into(), status: JapaneseGuardStatus::InitialAccepted })
+            } else {
+                Err(GuardFailure { message: "模擬エラー".into(), status: None })
+            };
+            tx.send(result).unwrap();
+            let mut app = App::new();
+            app.add_message::<AppEvent>().insert_resource(state).insert_resource(settings)
+                .insert_resource(ResourceSafetyState::default()).insert_resource(AvatarExpression::default())
+                .insert_resource(SpeechTaskLauncher(Arc::new(|_, _, _, _, _| panic!("test must not launch speech"))))
+                .add_systems(Update, receive_replies);
+            app.update();
+            let state = app.world().resource::<ChatState>();
+            assert_eq!(state.messages.len(), 2);
+            assert_eq!(state.messages[0].text, "同じ質問");
+            assert_eq!(state.messages[1].text, if succeeds { "新しい回答" } else { "元の回答" });
+            assert_eq!(state.draft, "入力中の文");
+            assert!(state.pending_reanswer.is_none() && state.speech_pending.is_none());
+        }
+    }
+
+    #[test]
     fn production_llm_receiver_handles_cancellation_without_starting_tts() {
         let (sender, receiver) = mpsc::channel();
         sender
@@ -1680,13 +1870,18 @@ mod tests {
         let spoken_text = Arc::new(Mutex::new(Vec::new()));
         let captured_spoken_text = spoken_text.clone();
         let speech_launcher = SpeechTaskLauncher(Arc::new(
-            move |text, _settings, _amplitude, _vowel, _playback_elapsed_ms| {
+            move |text, _settings, amplitude, vowel, playback_elapsed_ms| {
                 captured_spoken_text.lock().unwrap().push(text);
+                amplitude.store(0.5_f32.to_bits(), Ordering::Relaxed);
+                vowel.store(3, Ordering::Relaxed);
+                playback_elapsed_ms.store(1, Ordering::Relaxed);
                 let (sender, receiver) = mpsc::channel();
                 sender.send(Ok(())).unwrap();
                 SpeechTask {
+                    stages: std::sync::Arc::new(crate::speech_stage_timing::Stages::new(std::time::Instant::now())),
                     receiver,
                     cancel: Arc::new(AtomicBool::new(false)),
+                    pinned_output: Default::default(),
                 }
             },
         ));
@@ -1718,14 +1913,16 @@ mod tests {
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].role, "assistant");
         assert_eq!(state.messages[0].text, "こんにちは。");
-        assert_eq!(state.status, "読み上げ完了。");
+        assert_eq!(state.status, crate::tts_failure::SPEECH_CALLBACK_ENDED);
         assert!(state.pending.is_none());
         assert!(state.speech_pending.is_none());
         assert!(state.speech_backend.is_none());
         assert!(state.last_llm_latency_ms.is_some());
         assert!(state.last_speech_latency_ms.is_some());
-        assert_eq!(amplitude.load(Ordering::Relaxed), 0.0_f32.to_bits());
-        assert_eq!(vowel.load(Ordering::Relaxed), 5);
+        assert!(!Arc::ptr_eq(&state.speech_amplitude, &amplitude));
+        assert!(!Arc::ptr_eq(&state.speech_vowel, &vowel));
+        assert_eq!(state.speech_amplitude.load(Ordering::Relaxed), 0.0_f32.to_bits());
+        assert_eq!(state.speech_vowel.load(Ordering::Relaxed), 5);
     }
 
     #[test]
@@ -1744,8 +1941,10 @@ mod tests {
                     .send(Err(SpeechFailure::Failed("fixture output disconnected".to_owned())))
                     .unwrap();
                 SpeechTask {
+                    stages: std::sync::Arc::new(crate::speech_stage_timing::Stages::new(std::time::Instant::now())),
                     receiver,
                     cancel: Arc::new(AtomicBool::new(false)),
+                    pinned_output: Default::default(),
                 }
             },
         ));
@@ -1769,7 +1968,8 @@ mod tests {
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].role, "assistant");
         assert_eq!(state.messages[0].text, "音声テスト。");
-        assert_eq!(state.status, "fixture output disconnected");
+        assert_eq!(state.status, FIXTURE_SAFE_TTS_FAILURE_STATUS);
+        assert!(!state.status.contains("fixture output disconnected"));
         assert!(state.pending.is_none());
         assert!(state.speech_pending.is_none());
         assert!(state.speech_backend.is_none());
@@ -1778,11 +1978,13 @@ mod tests {
 
     #[test]
     fn production_tts_monitor_surfaces_completion_and_failure() {
-        for (result, expected_status) in [
-            (Ok(()), "読み上げ完了。"),
+        for (result, playback_elapsed_ms, expected_status) in [
+            (Ok(()), 1, crate::tts_failure::SPEECH_CALLBACK_ENDED),
+            (Ok(()), 0, crate::tts_failure::SPEECH_WORKER_ENDED),
             (
                 Err(SpeechFailure::Failed("fixture synthesis failure".to_owned())),
-                "fixture synthesis failure",
+                0,
+                FIXTURE_SAFE_TTS_FAILURE_STATUS,
             ),
         ] {
             let (sender, receiver) = mpsc::channel();
@@ -1793,6 +1995,7 @@ mod tests {
                     speech_pending: Some(Mutex::new(receiver)),
                     speech_backend: Some(TtsBackend::MacOs),
                     speech_started_at: Some(Instant::now()),
+                    speech_playback_elapsed_ms: Arc::new(AtomicU32::new(playback_elapsed_ms)),
                     ..ChatState::default()
                 })
                 .add_systems(Update, monitor_speech);
@@ -1800,6 +2003,7 @@ mod tests {
             app.update();
             let state = app.world().resource::<ChatState>();
             assert_eq!(state.status, expected_status);
+            assert!(!state.status.contains("fixture synthesis failure"));
             assert!(state.speech_pending.is_none());
             assert!(state.last_speech_latency_ms.is_some());
             assert!(state.speech_backend.is_none());
@@ -1842,6 +2046,207 @@ mod tests {
         assert!(state.last_speech_latency_ms.is_some());
     }
 
+    #[cfg(target_os = "macos")]
+    fn speech_terminal_fixture() -> (App, mpsc::Sender<Result<(), SpeechFailure>>, PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let mut chat = ChatState {
+            speech_pending: Some(Mutex::new(rx)),
+            speech_cancel: Some(Arc::new(AtomicBool::new(false))),
+            speech_started_at: Some(Instant::now()),
+            ..ChatState::default()
+        };
+        let path = std::env::temp_dir().join(format!(
+            "vomora-terminal-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        chat.obs_captions = ObsCaptions::fixture_from_settings_path(Some(path.join("settings.toml")));
+        chat.obs_captions.set_enabled(true);
+        assert!(chat.obs_captions.enabled);
+        let id = crate::obs_captions::PlaybackId::from_clock(&chat.speech_playback_elapsed_ms);
+        chat.obs_captions.prepare_ai(id, "only the fixture caption");
+        chat.studio.start_speech(&AppSettings::default());
+        let mut app = App::new();
+        app.add_message::<AppEvent>()
+            .insert_resource(chat)
+            .init_resource::<AppEventCapture>()
+            .add_systems(Update, (monitor_speech, capture_app_events).chain());
+        (app, tx, path)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speech_terminal_stop_and_queued_success_respect_both_observation_orders() {
+        for stop_first in [false, true] {
+            let (mut app, tx, path) = speech_terminal_fixture();
+            let caption = {
+                let chat = app.world().resource::<ChatState>();
+                chat.speech_playback_elapsed_ms.store(42, Ordering::Relaxed);
+                chat.obs_captions.path().unwrap().to_owned()
+            };
+            tx.send(Ok(())).unwrap();
+            if stop_first {
+                let mut state = app.world_mut().resource_mut::<ChatState>();
+                state.emergency_speech_stop.observe_request(Instant::now());
+                assert!(request_speech_cancel(&mut state, "fixture_stop"));
+            }
+            app.update();
+            {
+                let state = app.world().resource::<ChatState>();
+                assert!(state.speech_pending.is_none());
+                assert_eq!(state.studio.last_speech_category(), Some(if stop_first { "ended_after_stop" } else { "completed" }));
+                assert_eq!(state.emergency_speech_stop.label(Instant::now()),
+                    stop_first.then_some("処理完了（取消応答なし）"));
+                assert_eq!(fs::read_to_string(&caption).unwrap().contains("fixture"), !stop_first);
+            }
+            if !stop_first {
+                let mut state = app.world_mut().resource_mut::<ChatState>();
+                assert!(!request_speech_cancel(&mut state, "fixture_late_stop"));
+                assert_eq!(state.status, tts_failure::SPEECH_CALLBACK_ENDED);
+            }
+            app.update();
+            let events = &app.world().resource::<AppEventCapture>().0;
+            assert_eq!(events.iter().filter(|e| e.event == "playback_completed").count(), usize::from(!stop_first));
+            assert_eq!(events.iter().filter(|e| e.event == "speech_ended_after_stop").count(), usize::from(stop_first));
+            assert!(!events.iter().any(|e| e.event == "speech_cancelled"));
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn v0537_monitor_accepts_same_poll_terminal_only_with_matching_callback_clock() {
+        for elapsed in [0, 10] {
+            let (mut app, tx, path) = speech_terminal_fixture();
+            let caption = {
+                let mut chat = app.world_mut().resource_mut::<ChatState>();
+                chat.obs_captions.set_timing(crate::obs_captions::CaptionTiming::PlaybackStart);
+                let id = crate::obs_captions::PlaybackId::from_clock(&chat.speech_playback_elapsed_ms);
+                chat.obs_captions.prepare_ai(id, "same poll fixture");
+                chat.speech_playback_elapsed_ms.store(elapsed, Ordering::Relaxed);
+                chat.obs_captions.path().unwrap().to_owned()
+            };
+            tx.send(Ok(())).unwrap();
+            app.update();
+            assert_eq!(std::fs::read_to_string(&caption).unwrap().contains("fixture"), elapsed > 0);
+            drop(app);
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speech_terminal_short_output_logs_once_and_keeps_no_output_unobserved() {
+        for micros in [0, 250, 3_000, 20_000] {
+            let (mut app, tx, path) = speech_terminal_fixture();
+            let expected = audio_output::observed_clock_ms(Duration::from_micros(micros));
+            assert_eq!(expected, if micros == 0 { 0 } else { (micros / 1000).max(1) as u32 });
+            app.world().resource::<ChatState>().speech_playback_elapsed_ms.store(expected, Ordering::Relaxed);
+            tx.send(Ok(())).unwrap();
+            app.update();
+            app.update();
+            let events = &app.world().resource::<AppEventCapture>().0;
+            let terminal = events.iter().filter(|e| matches!(e.event, "playback_completed" | "speech_output_unobserved")).collect::<Vec<_>>();
+            assert_eq!(terminal.len(), 1);
+            assert_eq!(terminal[0].event, if micros == 0 { "speech_output_unobserved" } else { "playback_completed" });
+            assert_eq!(terminal[0].details["output_callback_observed"], micros > 0);
+            assert_eq!(terminal[0].details["speaker_or_obs_verified"], false);
+            assert_eq!(events.iter().filter(|e| e.event == "playback_started").count(), usize::from(micros > 0));
+            let state = app.world().resource::<ChatState>();
+            assert_eq!(state.studio.last_speech_category(), Some(if micros == 0 { "output_unobserved" } else { "completed" }));
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speech_terminal_failure_warns_only_if_output_may_already_have_played() {
+        for (heard, implicit_stop, disconnected) in [
+            (false, false, false), (true, true, false), (true, false, true),
+        ] {
+            let (mut app, tx, path) = speech_terminal_fixture();
+            {
+                let mut state = app.world_mut().resource_mut::<ChatState>();
+                state.draft = "next fixture".into();
+                state.speech_playback_elapsed_ms.store(u32::from(heard) * 3, Ordering::Relaxed);
+                if implicit_stop {
+                    // The failing Realtime player can cancel its sibling
+                    // before the UI ever sees a playback-start frame.
+                    state.speech_cancel.as_mut().unwrap().store(true, Ordering::Release);
+                }
+            }
+            if disconnected { drop(tx); }
+            else { tx.send(Err(SpeechFailure::Failed("fixture failure".into()))).unwrap(); }
+            app.update();
+            app.update();
+            let state = app.world().resource::<ChatState>();
+            assert_eq!(state.status.contains("重複"), heard);
+            assert!(!state.status.contains("fixture failure"));
+            assert!(state.speech_pending.is_none());
+            assert!(can_submit_draft(state, false));
+            assert!(!fs::read_to_string(state.obs_captions.path().unwrap()).unwrap().contains("fixture"));
+            let events = &app.world().resource::<AppEventCapture>().0;
+            assert!(!events.iter().any(|e| e.event == "playback_completed"));
+            assert_eq!(events.iter().filter(|e| matches!(e.event, "speech_pipeline_failed" | "worker_disconnected")).count(), 1);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speech_terminal_realtime_receipt_matches_only_the_current_utterance() {
+        use crate::{TtsRoute, realtime_stop_status};
+        use crate::tts_failure::RemoteStop;
+        let (mut app, first, path) = speech_terminal_fixture();
+        for (result_sender, receipt) in {
+            let (second, rx) = mpsc::channel();
+            let mut all = Vec::new();
+            all.push((first, Some(RemoteStop::Acknowledged), None));
+            all.push((second, Some(RemoteStop::Sent), Some(rx)));
+            all
+        }.into_iter().map(|(tx, receipt, rx)| ((tx, rx), receipt)) {
+            let (tx, rx) = result_sender;
+            {
+                let mut state = app.world_mut().resource_mut::<ChatState>();
+                if let Some(rx) = rx { state.speech_pending = Some(Mutex::new(rx)); }
+                state.speech_route = Some(TtsRoute::OpenAiRealtime);
+            }
+            let before = app.world().resource::<AppEventCapture>().0.len();
+            tx.send(Err(SpeechFailure::Cancelled(receipt))).unwrap();
+            app.update();
+            let state = app.world().resource::<ChatState>();
+            assert_eq!(state.status, realtime_stop_status::message(receipt));
+            assert!(!state.status.contains("課金停止"));
+            let emitted = &app.world().resource::<AppEventCapture>().0[before..];
+            assert_eq!(emitted.iter().filter(|event| event.event == "speech_cancelled").count(), 1);
+            let record = emitted.iter().find(|event| event.event == "speech_cancelled").unwrap();
+            assert_eq!(record.details["realtime_stop"], receipt.unwrap().code());
+            assert_eq!(record.details["backend_route_id"], "openai_realtime");
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speech_terminal_pending_stop_keeps_next_output_blocked_until_reply() {
+        let (mut app, tx, path) = speech_terminal_fixture();
+        {
+            let mut state = app.world_mut().resource_mut::<ChatState>();
+            state.draft = "next fixture".to_owned();
+            assert!(request_speech_cancel(&mut state, "fixture_stop"));
+            assert!(!can_submit_draft(&state, false));
+            assert!(!can_start_voice_diagnostic(&state, false));
+        }
+        app.update();
+        assert!(app.world().resource::<ChatState>().speech_pending.is_some());
+        tx.send(Err(SpeechFailure::Cancelled(None))).unwrap();
+        app.update();
+        let state = app.world().resource::<ChatState>();
+        assert!(state.speech_pending.is_none());
+        assert!(can_submit_draft(state, false));
+        assert!(can_start_voice_diagnostic(state, false));
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn production_tts_monitor_clears_disconnected_worker() {
         let (sender, receiver) = mpsc::channel::<Result<(), SpeechFailure>>();
@@ -1868,6 +2273,7 @@ mod tests {
     fn runtime_debug_report_includes_metrics_but_omits_chat_and_avatar_paths() {
         let mut chat = ChatState::default();
         chat.messages.push(ChatMessage {
+            requested_model: None,
             role: "user",
             text: "private conversation fixture".to_owned(),
         });

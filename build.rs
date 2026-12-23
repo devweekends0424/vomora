@@ -11,6 +11,19 @@ fn is_safe_build_id(value: &str) -> bool {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=AIVTUBER_BUILD_NAMESPACE");
+    if let Some(namespace) = env::var_os("AIVTUBER_BUILD_NAMESPACE") {
+        let namespace = namespace.to_str().expect("build namespace must be UTF-8");
+        assert!(
+            (1..=32).contains(&namespace.len())
+                && namespace.as_bytes()[0].is_ascii_lowercase()
+                && namespace.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+            "build namespace must start with a lowercase letter and contain only lowercase ASCII letters, digits, or hyphens",
+        );
+        println!("cargo:rustc-env=AIVTUBER_INSTANCE_NAMESPACE={namespace}");
+    } else {
+        println!("cargo:rustc-env=AIVTUBER_INSTANCE_NAMESPACE=");
+    }
     println!("cargo:rerun-if-env-changed=AIVTUBER_BUILD_ID");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_MACOS_CAMERA");
     let camera_helper = if env::var_os("CARGO_FEATURE_MACOS_CAMERA").is_some() {

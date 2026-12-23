@@ -1,0 +1,6 @@
+case	provenance	build_id	obs_version	capture_method	stream_before	record_before	stream_after	record_after	control_actions	unrelated_sources	frame_observation	recovery_ms	marker_inside	notification_scope	preview_observation	program_observation
+front	not_run	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unverified	unverified
+covered	not_run	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unverified	unverified
+minimized-restored	not_run	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unverified	unverified
+locked-dummy	not_run	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unverified	unverified
+monitor-move	not_run	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unknown	unverified	unverified

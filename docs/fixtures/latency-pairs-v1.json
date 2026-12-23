@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "model_threshold_ms": 50,
+  "output_threshold_ms": 50,
+  "rows": [
+    {
+      "condition": {"model": 1, "scenario": 1, "output": "built_in", "load": "idle"},
+      "trial": 1, "phase": "baseline",
+      "measurements": {"model_ms": 30, "output_ms": 15}
+    },
+    {
+      "condition": {"model": 1, "scenario": 1, "output": "built_in", "load": "idle"},
+      "trial": 1, "phase": "candidate",
+      "measurements": {"model_ms": 30, "output_ms": 80}
+    }
+  ]
+}

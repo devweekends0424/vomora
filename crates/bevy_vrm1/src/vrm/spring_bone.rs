@@ -1,6 +1,7 @@
 pub(crate) mod initialize;
 pub mod registry;
 mod update;
+pub use update::SpringUpdateCount;
 
 use crate::prelude::ColliderShape;
 use crate::vrm::spring_bone::initialize::SpringBoneInitializePlugin;
@@ -82,6 +83,42 @@ pub struct SpringJointProps {
     pub hit_radius: f32,
     pub stiffness: f32,
 }
+/// Clear residual spring velocity for just one avatar without changing its rig.
+#[derive(EntityEvent, Debug)]
+pub struct ResetSpringVelocity {
+    pub entity: Entity,
+}
+
+fn on_reset_spring_velocity(
+    reset: On<ResetSpringVelocity>,
+    roots: Query<&SpringRoot>,
+    mut states: Query<&mut SpringJointState>,
+    children: Query<&Children>,
+) {
+    reset_spring_bone_velocities(reset.event_target(), &roots, &mut states, &children);
+}
+
+pub(crate) fn reset_spring_bone_velocities(
+    entity: Entity,
+    roots: &Query<&SpringRoot>,
+    states: &mut Query<&mut SpringJointState>,
+    children: &Query<&Children>,
+) {
+    let mut pending = vec![entity];
+    while let Some(entity) = pending.pop() {
+        if let Ok(root) = roots.get(entity) {
+            for &joint in root.joints.iter() {
+                if let Ok(mut state) = states.get_mut(joint) {
+                    state.reset_velocity();
+                }
+            }
+        }
+        if let Ok(next) = children.get(entity) {
+            pending.extend(next.into_iter().copied());
+        }
+    }
+}
+
 pub struct VrmSpringBonePlugin;
 
 impl Plugin for VrmSpringBonePlugin {
@@ -95,10 +132,36 @@ impl Plugin for VrmSpringBonePlugin {
             .register_type::<SpringColliders>()
             .register_type::<SpringCenterNode>()
             .register_type::<SpringJointProps>()
+            .add_observer(on_reset_spring_velocity)
             .add_plugins((
                 SpringBoneInitializePlugin,
                 SpringBoneRegistryPlugin,
                 SpringBoneUpdatePlugin,
             ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_affects_only_springs_under_the_target_avatar() {
+        let mut app = App::new();
+        app.add_observer(on_reset_spring_velocity);
+        let world = app.world_mut();
+        let initial = SpringJointState { prev_tail: Vec3::ZERO, current_tail: Vec3::Y, ..default() };
+        let mut make_avatar = || {
+            let model = world.spawn_empty().id();
+            let joint = world.spawn(initial.clone()).id();
+            let spring = world.spawn(SpringRoot { joints: SpringJoints(vec![joint]), ..default() }).id();
+            world.entity_mut(model).add_child(spring);
+            (model, joint)
+        };
+        let (first, first_joint) = make_avatar();
+        let (_, second_joint) = make_avatar();
+        world.trigger(ResetSpringVelocity { entity: first });
+        assert_eq!(world.get::<SpringJointState>(first_joint).unwrap().prev_tail, Vec3::Y);
+        assert_eq!(world.get::<SpringJointState>(second_joint).unwrap().prev_tail, Vec3::ZERO);
     }
 }

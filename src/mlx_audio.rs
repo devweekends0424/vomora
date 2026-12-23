@@ -90,7 +90,7 @@ pub async fn synthesize_cancellable(
         list_model_ids_cancellable(&client, base_url.clone(), api_key, cancel.clone()).await?;
     if !model_ids.iter().any(|loaded| loaded == model) {
         return Err(SpeechFailure::Failed(format!(
-            "MLX-Audioモデル「{model}」はサーバーで読み込まれていません。MLX-Audio側でモデルを明示的に読み込んでください。AIVTuberはモデルを自動取得・読込しません。"
+            "MLX-Audioモデル「{model}」はサーバーで読み込まれていません。MLX-Audio側でモデルを明示的に読み込んでください。vomoraはモデルを自動取得・読込しません。"
         )));
     }
 
@@ -154,16 +154,7 @@ async fn list_model_ids_cancellable(
     )
     .await
     .map_err(|error| mlx_audio_http_error(error, "MLX-Audioモデル一覧"))?;
-    let models: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("MLX-Audioモデル一覧を解析できません: {error}"))?;
-    Ok(models
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
-        .map(str::to_owned)
-        .collect())
+    parse_model_ids(&bytes).map_err(Into::into)
 }
 
 fn mlx_audio_http_error(error: crate::http_cancel::Error, label: &str) -> SpeechFailure {
@@ -180,7 +171,7 @@ fn model_list_status_error(status: reqwest::StatusCode) -> String {
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     ) {
         return format!(
-            "MLX-Audioモデル一覧を取得できません（HTTP {status}）。認証に失敗しました。APIキーが必要なサーバーでは有効なキーをAIVTuberのKeychainへ保存し、認証不要なサーバーでは保存キーを削除してください。"
+            "MLX-Audioモデル一覧を取得できません（HTTP {status}）。認証に失敗しました。APIキーが必要なサーバーでは有効なキーをvomoraのKeychainへ保存し、認証不要なサーバーでは保存キーを削除してください。"
         );
     }
     format!(
@@ -218,16 +209,20 @@ fn list_model_ids(
         return Err(model_list_status_error(response.status()));
     }
     let bytes = read_bounded_body(response, MAX_MODEL_LIST_BYTES, "MLX-Audioモデル一覧")?;
-    let models: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("MLX-Audioモデル一覧を解析できません: {error}"))?;
-    Ok(models
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
-        .map(str::to_owned)
-        .collect())
+    parse_model_ids(&bytes)
+}
+
+fn parse_model_ids(bytes: &[u8]) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct ModelList { data: Vec<ModelEntry> }
+    #[derive(serde::Deserialize)]
+    struct ModelEntry { id: String }
+    let list: ModelList = serde_json::from_slice(bytes)
+        .map_err(|_| "MLX-Audioのモデル一覧が不正です。読込済みか判断できません。".to_owned())?;
+    if list.data.iter().any(|entry| entry.id.trim().is_empty()) {
+        return Err("MLX-Audioのモデル一覧に空のIDがあります。読込済みか判断できません。".to_owned());
+    }
+    Ok(list.data.into_iter().map(|entry| entry.id).collect())
 }
 
 fn validate_api_key(api_key: Option<&str>) -> Result<Option<&str>, String> {
@@ -321,6 +316,60 @@ fn read_bounded_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlx_model_list_ready_missing_and_unknown_do_not_install_or_fallback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (status, response) in [
+                ("200 OK", r#"{"data":[{"id":"chosen"},{"id":"default"}]}"#),
+                ("200 OK", r#"{"data":[{"id":"default"}]}"#),
+                ("200 OK", r#"{"status":"warming-up"}"#),
+                ("503 Service Unavailable", "{}"),
+                ("200 OK", r#"{"data":[{"id":"default"}]}"#),
+            ] {
+                let bound = std::time::Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < bound => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => panic!("fixture accept: {e}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut first = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_line(&mut first).unwrap();
+                assert!(first.starts_with("GET /v1/models "), "{first}");
+                while reader.read_line(&mut String::new()).unwrap() > 2 {}
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+            let limit = std::time::Instant::now() + Duration::from_millis(80);
+            while std::time::Instant::now() < limit {
+                assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        assert_eq!(check_model_ready(&base, "chosen", None), Ok(true));
+        assert_eq!(check_model_ready(&base, "chosen", None), Ok(false));
+        assert!(check_model_ready(&base, "chosen", None).unwrap_err().contains("判断できません"));
+        assert!(check_model_ready(&base, "chosen", None).unwrap_err().contains("503"));
+        // The earlier probe was positive, but the server removed the model.
+        // The actual utterance rechecks and must never POST a substitute model.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(synthesize_cancellable(
+            &base, None, "chosen", "fixture", "", 1.0, "", "fixture",
+            Arc::new(AtomicBool::new(false)),
+        )).err().expect("the selected model disappeared");
+        assert_eq!(crate::tts_failure::classify_speech_failure_category(&error.to_string()), "local_model_not_ready");
+        server.join().unwrap();
+    }
 
     #[test]
     fn latest_mlx_audio_omits_blank_language_but_keeps_explicit_kokoro_setting() {

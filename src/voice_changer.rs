@@ -285,20 +285,40 @@ mod tests {
     }
 
     #[test]
-    fn pitch_presets_move_the_dominant_tone_and_keep_sample_count() {
+    fn reconcile_v0160_loud_and_quiet_segments_keep_pitch_direction_without_rails() {
+        for (preset, expected) in [(VoicePreset::Brighter, 262_u32), (VoicePreset::Lower, 185_u32)] {
+            let mut samples = sine(220.0, 0.025);
+            samples.extend(sine(220.0, 0.9));
+            let mut effects = VoiceEffects::new(RATE, preset, Default::default()).unwrap();
+            effects.process_in_place(&mut samples);
+            for section in [&samples[6_000..48_000], &samples[54_000..96_000]] {
+                let peak = spectral_peak(section, 150, 300);
+                assert!(peak.abs_diff(expected) <= 12);
+                assert_eq!(peak > 220, expected > 220);
+                assert_eq!(section.iter().filter(|sample| sample.abs() >= 1.0).count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_v0153_pitch_presets_move_the_dominant_tone_and_keep_sample_count() {
         for (preset, expected) in [
             (VoicePreset::Brighter, 262_u32),
             (VoicePreset::Lower, 185_u32),
         ] {
-            let mut fx = VoiceEffects::new(RATE, preset, Default::default()).unwrap();
-            let mut signal = sine(220.0, 0.5);
-            fx.process_in_place(&mut signal);
-            let peak = spectral_peak(&signal[4800..], 150, 300);
-            // A crossfaded delay creates audible sidebands; this is a broad
-            // directional diagnostic, not a formant/voice-quality claim.
-            eprintln!("target={expected} Hz dominant_in_150_to_300_hz={peak} Hz");
-            assert!(peak.abs_diff(expected) <= 12);
-            assert_eq!(signal.len(), RATE as usize);
+            for amplitude in [0.025, 0.9] {
+                let mut fx = VoiceEffects::new(RATE, preset, Default::default()).unwrap();
+                let mut signal = sine(220.0, amplitude);
+                let input_rails = signal.iter().filter(|sample| sample.abs() >= 1.0).count();
+                fx.process_in_place(&mut signal);
+                let output_rails = signal.iter().filter(|sample| sample.abs() >= 1.0).count();
+                let peak = spectral_peak(&signal[4800..], 150, 300);
+                eprintln!("level={amplitude} target={expected} measured={peak} input_rails={input_rails} output_rails={output_rails}");
+                assert!(peak.abs_diff(expected) <= 12);
+                assert_eq!(peak > 220, expected > 220);
+                assert_eq!(signal.len(), RATE as usize);
+                assert_eq!((input_rails, output_rails), (0, 0));
+            }
         }
     }
 

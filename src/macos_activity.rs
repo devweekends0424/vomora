@@ -17,7 +17,7 @@ impl BackgroundActivity {
 
         let process_info = NSProcessInfo::processInfo();
         let reason =
-            NSString::from_str("AIVTuber background rendering and user-requested local work");
+            NSString::from_str("vomora background rendering and user-requested local work");
         let activity = process_info.beginActivityWithOptions_reason(
             NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
             &reason,

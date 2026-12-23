@@ -1,6 +1,6 @@
 [package]
 name = "aivtuber"
-version = "0.2.0"
+version = "0.2.2"
 edition = "2024"
 description = "A local-first Bevy AI VTuber with VRM, LLM chat, and speech"
 license = "MIT OR Apache-2.0"
@@ -38,6 +38,8 @@ tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 sysinfo = { version = "0.38.4", default-features = false, features = ["disk", "system"] }
 toml_edit = "0.25.17"
+unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6.2", optional = true }
@@ -55,3 +57,6 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[patch.crates-io]
+cpal = { path = "vendor/cpal" }

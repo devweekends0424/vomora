@@ -1,0 +1,3 @@
+case_id	os_class	gpu_class	receiver_count	init_outcome	failure_category	provenance
+fixture-a	macos-fixture-a	metal-fixture	2	initialized	none	synthetic
+fixture-b	macos-fixture-b	non-metal-fixture	0	failed	metal_backend	synthetic

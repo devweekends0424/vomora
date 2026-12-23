@@ -1,0 +1,6 @@
+trial	playback_ms	receiver_ms	clock_relation	provenance
+1	100	128	same	synthetic
+2	200	216	same	synthetic
+3	300	345	same	synthetic
+4	400	unknown	same	synthetic
+5	unknown	525	same	synthetic

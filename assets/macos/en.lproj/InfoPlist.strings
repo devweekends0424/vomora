@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>When you start camera tracking, vomora uses the camera to animate the avatar’s head direction, blinks, and mouth, and optionally its upper-body arm movements. Camera images are not stored or transmitted.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>When you start local speech recognition, vomora uses the microphone to record your speech and transcribe it.</string>
+</dict>
+</plist>

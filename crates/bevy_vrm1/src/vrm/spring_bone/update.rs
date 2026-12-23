@@ -10,12 +10,16 @@ const MIN_SPRING_DIRECTION_LENGTH_SQUARED: f32 = 1.0e-12;
 
 pub struct SpringBoneUpdatePlugin;
 
+/// Number of simulation frames that updated at least one valid spring joint.
+#[derive(Resource, Default)]
+pub struct SpringUpdateCount(pub u64);
+
 impl Plugin for SpringBoneUpdatePlugin {
     fn build(
         &self,
         app: &mut App,
     ) {
-        app.add_systems(
+        app.init_resource::<SpringUpdateCount>().add_systems(
             PostUpdate,
             update_spring_bones
                 .in_set(VrmSystemSets::SpringBone)
@@ -29,8 +33,10 @@ fn update_spring_bones(
     mut joints: Query<(&ChildOf, &mut SpringJointState, &SpringJointProps)>,
     spring_roots: Query<&SpringRoot>,
     time: Res<Time>,
+    mut count: ResMut<SpringUpdateCount>,
 ) {
     let delta_time = time.delta_secs();
+    let mut updated = false;
     for spring_root in spring_roots.iter() {
         let center_gtf = spring_root
             .center_node
@@ -122,8 +128,10 @@ fn update_spring_bones(
             state.current_tail = next_tail_local;
             tf.rotation = rotation;
             *gtf = parent_gtf.mul_transform(*tf);
+            updated = true;
         }
     }
+    if updated { count.0 = count.0.wrapping_add(1); }
 }
 
 fn finite_spring_direction(direction: Vec3) -> Option<Vec3> {

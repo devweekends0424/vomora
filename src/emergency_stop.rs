@@ -1,6 +1,14 @@
 //! Worker-level evidence for an emergency stop, never a claim of acoustic silence.
 use std::time::{Duration, Instant};
 
+/// This app's dedicated chord, independent of the draft's keyboard focus.
+pub(crate) fn dedicated_chord(
+    app_focused: bool, control: bool, option: bool, shift: bool, m_just_pressed: bool,
+    extra_key: bool,
+) -> bool {
+    app_focused && control && option && shift && m_just_pressed && !extra_key
+}
+
 const ACK_LIMIT: Duration = Duration::from_secs(3);
 
 pub(crate) enum WorkerOutcome {
@@ -32,24 +40,38 @@ impl WorkerStop {
         }
     }
 
-    pub(crate) fn label(&self, now: Instant) -> Option<&'static str> {
-        match self {
-            Self::Idle => None,
-            Self::Waiting(start) if now.saturating_duration_since(*start) >= ACK_LIMIT => {
-                Some("停止未確認（応答待ち）")
-            }
-            Self::Waiting(_) => Some("停止要求中"),
-            Self::Resolved(WorkerOutcome::ReportedCancellation) => Some("取消応答あり"),
-            Self::Resolved(WorkerOutcome::Completed) => Some("処理完了（取消応答なし）"),
-            Self::Resolved(WorkerOutcome::Ended) => Some("処理終了応答あり"),
-            Self::Resolved(WorkerOutcome::Failed) => Some("停止未確認（失敗または応答なし）"),
-        }
+    pub(crate) fn localized_label(&self, now: Instant, language: super::UiLanguage) -> Option<&'static str> {
+        let tr = |ja, en| language.text(ja, en);
+        Some(match self {
+            Self::Idle => return None,
+            Self::Waiting(start) if now.saturating_duration_since(*start) >= ACK_LIMIT =>
+                tr("停止未確認（応答待ち）", "Stop unconfirmed (awaiting response)"),
+            Self::Waiting(_) => tr("停止要求中", "Stop requested"),
+            Self::Resolved(WorkerOutcome::ReportedCancellation) => tr("取消応答あり", "Cancellation acknowledged"),
+            Self::Resolved(WorkerOutcome::Completed) => tr("処理完了（取消応答なし）", "Completed (no cancellation acknowledgement)"),
+            Self::Resolved(WorkerOutcome::Ended) => tr("処理終了応答あり", "End acknowledged"),
+            Self::Resolved(WorkerOutcome::Failed) => tr("停止未確認（失敗または応答なし）", "Stop unconfirmed (failure or no response)"),
+        })
     }
+
+    pub(crate) fn label(&self, now: Instant) -> Option<&'static str> {
+        self.localized_label(now, super::UiLanguage::Japanese)
+    }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_focused_stop_chord_ignores_draft_focus() {
+        // Check every combination of the six independent inputs.
+        for bits in 0_u8..64 {
+            let has = |bit: u32| bits & (1_u8 << bit) != 0;
+            assert_eq!(dedicated_chord(has(0), has(1), has(2), has(3), has(4), has(5)), bits == 31);
+        }
+    }
 
     #[test]
     fn idle_and_unrelated_results_remain_idle() {

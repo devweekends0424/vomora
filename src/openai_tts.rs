@@ -163,6 +163,7 @@ async fn synthesize_at(
 
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .build()
@@ -205,17 +206,28 @@ async fn synthesize_at(
         let code = openai_error_code(&body);
         return Err(SpeechFailure::Failed(openai_error_message(status.as_u16(), code)));
     }
+    if let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE) {
+        let supported = content_type.to_str().ok()
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| ["audio/wav", "audio/x-wav", "audio/wave",
+                "audio/vnd.wave", "application/octet-stream"].iter()
+                .any(|kind| value.trim().eq_ignore_ascii_case(kind)));
+        if !supported {
+            return Err(SpeechFailure::Failed(crate::tts_failure::CLOUD_TTS_INVALID_AUDIO.to_owned()));
+        }
+    }
     let wav = crate::http_cancel::read_bounded_body(
         response,
         MAX_AUDIO_BYTES,
         "OpenAI TTSの音声",
-        cancel,
+        cancel.clone(),
     )
     .await
     .map_err(openai_http_error)?;
-    if wav.get(0..4) != Some(b"RIFF") || wav.get(8..12) != Some(b"WAVE") {
-        return Err(SpeechFailure::Failed("OpenAI TTSが有効なWAV音声を返しませんでした。".to_owned()));
-    }
+    crate::wav_audio::parse_wav_layout(&wav, &cancel).map_err(|error| match error {
+        SpeechFailure::Cancelled(_) => error,
+        _ => SpeechFailure::Failed(crate::tts_failure::CLOUD_TTS_INVALID_AUDIO.to_owned()),
+    })?;
     Ok(Synthesis { wav })
 }
 
@@ -246,7 +258,7 @@ fn openai_error_message(status: u16, code: Option<&str>) -> String {
         Some("permission_denied") => {
             "APIキーのプロジェクト権限とSpeech APIの利用可否を確認してください。"
         }
-        Some("invalid_api_key") => "AIVTuber用Keychain項目が有効なAPIキーか確認してください。",
+        Some("invalid_api_key") => "vomora用Keychain項目が有効なAPIキーか確認してください。",
         Some("organization_deactivated") => "OpenAI組織の状態を確認してください。",
         Some("rate_limit_exceeded") => {
             "APIプロジェクトのレート制限または利用枠を確認してください。"
@@ -269,7 +281,7 @@ fn openai_http_error(error: crate::http_cancel::Error) -> SpeechFailure {
     SpeechFailure::Failed(match error {
         crate::http_cancel::Error::Cancelled => return SpeechFailure::Cancelled(None),
         crate::http_cancel::Error::Request(_) => {
-            "OpenAI TTSへ接続できませんでした。接続先とネットワークを確認してください。".to_owned()
+            crate::tts_failure::CLOUD_SPEECH_TRANSPORT.to_owned()
         }
         crate::http_cancel::Error::Response(error) => error,
     })
@@ -278,7 +290,8 @@ fn openai_http_error(error: crate::http_cancel::Error) -> SpeechFailure {
 fn validate_endpoint(value: &str, allow_test_loopback: bool) -> Result<reqwest::Url, String> {
     let endpoint =
         reqwest::Url::parse(value).map_err(|_| "OpenAI TTSの接続先URLが不正です。".to_owned())?;
-    let official = endpoint.scheme() == "https" && endpoint.host_str() == Some("api.openai.com");
+    let official = endpoint.scheme() == "https" && endpoint.host_str() == Some("api.openai.com")
+        && endpoint.port_or_known_default() == Some(443);
     let loopback_test = allow_test_loopback
         && endpoint.scheme() == "http"
         && matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
@@ -300,7 +313,8 @@ fn validate_models_endpoint(
 ) -> Result<reqwest::Url, String> {
     let endpoint =
         reqwest::Url::parse(value).map_err(|_| "OpenAIモデル一覧のURLが不正です。".to_owned())?;
-    let official = endpoint.scheme() == "https" && endpoint.host_str() == Some("api.openai.com");
+    let official = endpoint.scheme() == "https" && endpoint.host_str() == Some("api.openai.com")
+        && endpoint.port_or_known_default() == Some(443);
     let loopback_test = allow_test_loopback
         && endpoint.scheme() == "http"
         && matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
@@ -511,18 +525,9 @@ mod tests {
     #[test]
     fn production_endpoint_is_fixed_to_official_https_host() {
         assert!(API_ENDPOINT.starts_with("https://api.openai.com/"));
-        assert!(
-            run_synthesize_at(
-                "http://127.0.0.1:1234/v1/audio/speech",
-                "key",
-                "gpt-4o-mini-tts",
-                "alloy",
-                "",
-                1.0,
-                "hello"
-            )
-            .is_err()
-        );
+        assert!(validate_endpoint("http://127.0.0.1:1234/v1/audio/speech", false).is_err());
+        assert!(validate_endpoint("https://api.openai.com:8443/v1/audio/speech", false).is_err());
+        assert!(validate_endpoint("https://api.openai.com/v1/audio/speech", false).is_ok());
     }
 
     #[test]
@@ -549,7 +554,7 @@ mod tests {
 
     #[test]
     fn sends_explicit_request_and_accepts_only_wav_body() {
-        let body = b"RIFF\x04\0\0\0WAVE";
+        let body = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\x02\0\0\0\x01\0";
         let mut response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -579,6 +584,60 @@ mod tests {
         assert!(request.contains("\"instructions\":\"gentle\""));
         assert!(request.contains("\"speed\":1.25"));
         assert!(!request.contains("api-key"));
+    }
+
+    #[test]
+    fn rejects_non_audio_and_truncated_waveforms_without_exposing_body_text() {
+        for (kind, body) in [
+            ("application/json", &b"{\"message\":\"private fixture\"}"[..]),
+            ("audio/wav", &b"RIFF\x04\0\0\0WAVE"[..]),
+        ] {
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len(),
+            ).into_bytes();
+            response.extend_from_slice(body);
+            let (endpoint, server) = mock_response(Box::leak(response.into_boxed_slice()));
+            let error = run_synthesize_at(&endpoint, "fixture-key", "model", "alloy", "", 1.0, "fixture").unwrap_err();
+            assert_eq!(error, crate::tts_failure::CLOUD_TTS_INVALID_AUDIO);
+            assert!(server.join().unwrap().starts_with("POST /v1/audio/speech HTTP/1.1"));
+        }
+    }
+
+    #[test]
+    fn interrupted_speech_is_not_automatically_resent_and_manual_retry_sends_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let finish = done.clone();
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while !finish.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut bytes = [0; 1024];
+                        let n = stream.read(&mut bytes).unwrap();
+                        assert!(bytes[..n].starts_with(b"POST /v1/audio/speech"));
+                        observed.fetch_add(1, Ordering::Release);
+                        // Simulate a disconnect after the request reaches the sink,
+                        // before any response shape is available.
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                    Err(e) => panic!("fixture accept: {e}"),
+                }
+            }
+        });
+        let request = || run_synthesize_at(&endpoint, "fixture-key", "model", "alloy", "", 1.0, "fixture");
+        assert_eq!(request().unwrap_err(), crate::tts_failure::CLOUD_SPEECH_TRANSPORT);
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert_eq!(request().unwrap_err(), crate::tts_failure::CLOUD_SPEECH_TRANSPORT);
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        done.store(true, Ordering::Release);
+        server.join().unwrap();
     }
 
     #[test]

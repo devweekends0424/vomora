@@ -1,5 +1,11 @@
+pub mod file_stamp;
+pub mod preflight;
+
+use file_stamp::FileStamp;
+
 use std::{
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
@@ -27,6 +33,8 @@ const MAX_NEW_TOKENS: usize = 96;
 struct LoadedModel {
     model_path: PathBuf,
     tokenizer_path: PathBuf,
+    model_stamp: FileStamp,
+    tokenizer_stamp: Option<FileStamp>,
     model: QuantizedModel,
     tokenizer: Tokenizer,
     end_tokens: Vec<u32>,
@@ -89,6 +97,21 @@ pub fn generate_chat_with_repair_context(
     cancel: &AtomicBool,
     correcting: bool,
 ) -> anyhow::Result<String> {
+    generate_chat_with_repair_context_observed(
+        model_path, tokenizer_path, system_prompt, history, cancel, correcting, |_| {},
+    )
+}
+
+/// Report only the interval spent in synchronous cold loading, not cache lookup or inference.
+pub fn generate_chat_with_repair_context_observed(
+    model_path: &Path,
+    tokenizer_path: &Path,
+    system_prompt: &str,
+    history: &[(String, String)],
+    cancel: &AtomicBool,
+    correcting: bool,
+    loading: impl Fn(bool),
+) -> anyhow::Result<String> {
     let required_start = required_history_start(history, correcting)
         .context("conversation has no original user message")?;
     ensure_not_cancelled(cancel, "before model setup")?;
@@ -100,14 +123,17 @@ pub fn generate_chat_with_repair_context(
         .lock()
         .map_err(|_| anyhow::anyhow!("Candle model cache lock is poisoned"))?;
     let must_reload = cached.as_ref().is_none_or(|session| {
-        session.model_path != model_path || session.tokenizer_path != tokenizer_path
+        !session.reusable_as(model_path, tokenizer_path)
     });
     if must_reload {
         // A different model path invalidates the old cache. Drop it before doing
         // potentially expensive synchronous loading so cancellation or failure
         // cannot leave the previous model resident alongside the replacement.
         *cached = None;
-        let loaded = load_model(model_path, tokenizer_path, cancel)?;
+        loading(true);
+        let loaded = load_model(model_path, tokenizer_path, cancel, false);
+        loading(false);
+        let loaded = loaded?;
         ensure_not_cancelled(cancel, "after model setup")?;
         *cached = Some(loaded);
     }
@@ -124,6 +150,10 @@ pub fn generate_chat_with_repair_context(
         .context("Candle model cache did not initialize")?;
 
     let prompt_tokens = encode_recent_history(session, system_prompt, history, required_start)?;
+    if !session.files_current() {
+        *cached = None;
+        bail!("Candleのファイルが変更されました。設定を確認してから再送してください。");
+    }
 
     let drop_after_generation = session.model.must_drop_after_generation();
     let generation = generate_tokens(session, &prompt_tokens, cancel);
@@ -132,6 +162,35 @@ pub fn generate_chat_with_repair_context(
         *cached = None;
     }
     generation
+}
+
+impl LoadedModel {
+    fn files_current(&self) -> bool {
+        self.model_stamp.is_current(&self.model_path)
+            && self.tokenizer_stamp.as_ref().is_none_or(|stamp| stamp.is_current(&self.tokenizer_path))
+    }
+
+    fn reusable_as(&self, model: &Path, tokenizer: &Path) -> bool {
+        self.model_path == model && self.tokenizer_path == tokenizer
+            && file_stamp::reusable_file_pair(&self.model_stamp, model, self.tokenizer_stamp.as_ref(), tokenizer)
+    }
+}
+
+/// Explicit Qwen2 weight loading only. No tokens are generated and Gemma3 is
+/// deliberately excluded because its KV cache cannot be reused here.
+pub fn preload_qwen2(model: &Path, tokenizer: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
+    ensure_not_cancelled(cancel, "before preload")?;
+    let mut cached = MODEL_SESSION.get_or_init(|| Mutex::new(None)).lock()
+        .map_err(|_| anyhow::anyhow!("Candle model cache lock is poisoned"))?;
+    ensure_not_cancelled(cancel, "before preload setup")?;
+    if cached.as_ref().is_some_and(|entry| matches!(&entry.model, QuantizedModel::Qwen2(_)) && entry.reusable_as(model, tokenizer)) {
+        return Ok(());
+    }
+    *cached = None;
+    let candidate = load_model(model, tokenizer, cancel, true)?;
+    ensure_not_cancelled(cancel, "after preload")?;
+    *cached = Some(candidate);
+    Ok(())
 }
 
 /// The oldest message that must survive truncation, indexed in the original history.
@@ -231,10 +290,12 @@ fn load_model(
     model_path: &Path,
     tokenizer_path: &Path,
     cancel: &AtomicBool,
+    qwen_only: bool,
 ) -> anyhow::Result<LoadedModel> {
     ensure_not_cancelled(cancel, "before GGUF open")?;
     let mut model_file = File::open(model_path)
         .with_context(|| format!("failed to open GGUF model {}", model_path.display()))?;
+    let model_stamp = FileStamp::for_handle(&model_file).context("GGUFのファイル情報を確認できません。")?;
     let content = gguf_file::Content::read(&mut model_file)
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("failed to parse GGUF model {}", model_path.display()))?;
@@ -244,8 +305,11 @@ fn load_model(
         .get("general.architecture")
         .and_then(|value| value.to_string().ok())
         .map(String::as_str);
+    if qwen_only && architecture != Some("qwen2") {
+        bail!("先読みはQwen2系だけに対応します。");
+    }
     let device = Device::Cpu;
-    let (model, tokenizer, end_markers): (QuantizedModel, Tokenizer, &[&str]) = match architecture {
+    let (model, tokenizer, end_markers, tokenizer_stamp): (QuantizedModel, Tokenizer, &[&str], Option<FileStamp>) = match architecture {
         Some("qwen2") => {
             if tokenizer_path.as_os_str().is_empty() {
                 bail!("Qwen2 GGUF requires a matching tokenizer.json path");
@@ -256,12 +320,19 @@ fn load_model(
                     tokenizer_path.display()
                 );
             }
-            let tokenizer = Tokenizer::from_file(tokenizer_path)
-                .map_err(anyhow::Error::msg)
-                .with_context(|| {
-                    format!("failed to load tokenizer {}", tokenizer_path.display())
-                })?;
+            let tokenizer_file = File::open(tokenizer_path).context("Candleのtokenizer.jsonを開けません。")?;
+            let tokenizer_stamp = FileStamp::for_handle(&tokenizer_file).context("tokenizer.jsonのファイル情報を確認できません。")?;
+            const TOKENIZER_LIMIT: u64 = 64 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            tokenizer_file.take(TOKENIZER_LIMIT + 1).read_to_end(&mut bytes)
+                .context("Candleのtokenizer.jsonを読み取れません。")?;
+            if bytes.len() as u64 > TOKENIZER_LIMIT { bail!("Candleのtokenizer.jsonが読み取り上限を超えています。"); }
+            let tokenizer = Tokenizer::from_bytes(bytes).map_err(anyhow::Error::msg)
+                .context("Candleのtokenizer.json形式を読み取れません。")?;
             ensure_not_cancelled(cancel, "after tokenizer load")?;
+            if preflight::mismatch(&tokenizer, preflight::loaded_markers(&content)) {
+                bail!("Candle: GGUFとtokenizer.jsonの特殊トークンIDが一致しません。対応する組み合わせを選んでください。");
+            }
             let model = quantized_qwen2::ModelWeights::from_gguf(content, &mut model_file, &device)
                 .context("failed to load Qwen2 GGUF weights on CPU")?;
             ensure_not_cancelled(cancel, "after Qwen2 weight load")?;
@@ -269,6 +340,7 @@ fn load_model(
                 QuantizedModel::Qwen2(model),
                 tokenizer,
                 &["<|im_end|>", "<|endoftext|>"],
+                Some(tokenizer_stamp),
             )
         }
         Some("gemma3") => {
@@ -282,6 +354,7 @@ fn load_model(
                 QuantizedModel::Gemma3(model),
                 tokenizer,
                 &["<end_of_turn>", "<eos>"],
+                None,
             )
         }
         other => bail!(
@@ -292,13 +365,15 @@ fn load_model(
         .iter()
         .filter_map(|token| tokenizer.token_to_id(token))
         .collect();
-    Ok(LoadedModel {
+    let loaded = LoadedModel {
         model_path: model_path.to_path_buf(),
         tokenizer_path: tokenizer_path.to_path_buf(),
-        model,
-        tokenizer,
-        end_tokens,
-    })
+        model_stamp, tokenizer_stamp, model, tokenizer, end_tokens,
+    };
+    if !loaded.files_current() {
+        bail!("読み込み中にCandleのファイルが変更されました。モデルを選び直してください。");
+    }
+    Ok(loaded)
 }
 
 fn ensure_not_cancelled(cancel: &AtomicBool, stage: &str) -> anyhow::Result<()> {

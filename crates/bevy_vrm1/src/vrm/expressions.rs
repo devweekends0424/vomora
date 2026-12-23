@@ -118,6 +118,28 @@ pub struct ExpressionEntityMap(pub HashMap<VrmExpression, Entity>);
 #[reflect(Component)]
 pub struct ExpressionOverride(pub f32);
 
+/// Optional procedural blink source. An explicit override keeps precedence,
+/// and a non-blink expression never consumes this component.
+#[derive(Component, Reflect, Debug, Clone, Copy)]
+#[reflect(Component)]
+pub struct ProceduralBlinkWeight(pub f32);
+
+/// Transient lip-sync on mapped mouth channels; removing it restores any
+/// underlying animation or manual expression without clearing other channels.
+#[derive(Component, Reflect, Debug, Clone, Copy)]
+#[reflect(Component)]
+pub struct PartnerSpeechWeight(pub f32);
+
+fn expression_raw_weight(animated: f32, manual: Option<&ExpressionOverride>, blink: Option<&ProceduralBlinkWeight>, is_blink: bool) -> f32 {
+    if let Some(ExpressionOverride(weight)) = manual { return *weight; }
+    if is_blink && let Some(ProceduralBlinkWeight(weight)) = blink
+        && weight.is_finite()
+    {
+        return animated.max(weight.clamp(0.0, 1.0));
+    }
+    animated
+}
+
 /// Sets expression weights on a VRM model, **replacing all previous overrides**.
 ///
 /// Trigger this event to directly control facial expressions.
@@ -421,6 +443,8 @@ impl Plugin for VrmExpressionPlugin {
             .register_type::<VrmExpressionRegistry>()
             .register_type::<ExpressionEntityMap>()
             .register_type::<ExpressionOverride>()
+            .register_type::<ProceduralBlinkWeight>()
+            .register_type::<PartnerSpeechWeight>()
             .register_type::<ExpressionOverrideSettings>()
             .register_type::<EffectiveExpressionWeight>()
             .register_type::<ExpressionCategoryTag>()
@@ -481,6 +505,7 @@ fn apply_initialize_expressions(
                 &metadata.nodes,
             )),
             ExpressionCategoryTag(metadata.category),
+            ExpressionOwner(vrm_entity),
             metadata.override_settings.clone(),
         ));
         if metadata.is_binary {
@@ -501,6 +526,24 @@ fn apply_initialize_expressions(
         .insert(ExpressionEntityMap(entity_map));
 }
 
+#[derive(Component, Clone, Copy)]
+struct ExpressionOwner(Entity);
+
+/// Cancellation from one avatar must never apply to a different rig.
+#[derive(Default)]
+pub struct ExpressionBlendBudget(HashMap<Option<Entity>, [f32; 3]>);
+impl ExpressionBlendBudget {
+    pub fn add(&mut self, owner: Option<Entity>, rates: [f32; 3]) {
+        let stored = self.0.entry(owner).or_default();
+        for (sum, rate) in stored.iter_mut().zip(rates) { *sum += rate; }
+    }
+    pub fn remaining(&self, owner: Option<Entity>) -> [f32; 3] {
+        self.0.get(&owner).copied().unwrap_or_default().map(|x| 1.0 - x.clamp(0.0, 1.0))
+    }
+}
+
+pub fn cap_blink_overlap(weight: f32) -> f32 { weight.clamp(0.0, 1.0) }
+
 fn bind_expressions(
     mut morph_query: Query<&mut MorphWeights>,
     mut rig_expressions: Query<(
@@ -510,20 +553,22 @@ fn bind_expressions(
         &ExpressionCategoryTag,
         &ExpressionOverrideSettings,
         Option<&ExpressionOverride>,
+        Option<&ProceduralBlinkWeight>,
+        Option<&PartnerSpeechWeight>,
+        Option<&ExpressionOwner>,
         Option<&BinaryExpression>,
         &mut EffectiveExpressionWeight,
     )>,
 ) {
     // Pass 1: Collect output weights and accumulate override rates.
     // Also collect all mesh entities that need resetting.
-    let mut mouth_rate: f32 = 0.0;
-    let mut blink_rate: f32 = 0.0;
-    let mut look_at_rate: f32 = 0.0;
+    let mut budget = ExpressionBlendBudget::default();
 
     struct ExpressionEntry {
         entity: Entity,
         output_weight: f32,
         category: ExpressionCategory,
+        owner: Option<Entity>,
         is_binary: bool,
         binds: Vec<(Entity, usize, f32)>,
     }
@@ -531,13 +576,13 @@ fn bind_expressions(
     let mut entries: Vec<ExpressionEntry> = Vec::new();
     let mut mesh_entities: Vec<Entity> = Vec::new();
 
-    for (entity, tf, retarget, category_tag, override_settings, maybe_override, maybe_binary, _) in
+    for (entity, tf, retarget, category_tag, override_settings, maybe_override, procedural_blink, speech_mouth, owner, maybe_binary, _) in
         rig_expressions.iter()
     {
-        let raw_weight = match maybe_override {
-            Some(ExpressionOverride(w)) => *w,
-            None => tf.translation.x,
-        };
+        let base = expression_raw_weight(
+            tf.translation.x, maybe_override, procedural_blink, category_tag.0 == ExpressionCategory::Blink,
+        );
+        let raw_weight = speech_mouth.map_or(base, |speech| speech.0.clamp(0.0,1.0));
         let is_binary = maybe_binary.is_some();
         let output_weight = if is_binary {
             if raw_weight > 0.5 { 1.0 } else { 0.0 }
@@ -545,9 +590,18 @@ fn bind_expressions(
             raw_weight.clamp(0.0, 1.0)
         };
 
-        mouth_rate += override_settings.override_mouth.rate(output_weight);
-        blink_rate += override_settings.override_blink.rate(output_weight);
-        look_at_rate += override_settings.override_look_at.rate(output_weight);
+        // An ambient blink may close these eyelids but must not use the
+        // expression's category-cancellation flags against speech or gaze.
+        let cancellation_source = expression_raw_weight(tf.translation.x, maybe_override, None, false);
+        let cancellation_weight = if is_binary {
+            if cancellation_source > 0.5 { 1.0 } else { 0.0 }
+        } else { cancellation_source.clamp(0.0, 1.0) };
+        let owner = owner.map(|owner| owner.0);
+        budget.add(owner,[
+            override_settings.override_mouth.rate(cancellation_weight),
+            override_settings.override_blink.rate(cancellation_weight),
+            override_settings.override_look_at.rate(cancellation_weight),
+        ]);
 
         let binds: Vec<(Entity, usize, f32)> = retarget
             .0
@@ -562,17 +616,14 @@ fn bind_expressions(
             entity,
             output_weight,
             category: category_tag.0,
+            owner,
             is_binary,
             binds,
         });
     }
 
-    // Pass 2: Compute per-category multipliers.
-    let mouth_mul = 1.0 - mouth_rate.clamp(0.0, 1.0);
-    let blink_mul = 1.0 - blink_rate.clamp(0.0, 1.0);
-    let look_at_mul = 1.0 - look_at_rate.clamp(0.0, 1.0);
-
-    // Pass 3: Reset morph weights, then accumulate.
+    // Pass 2: Reset morph weights, then blend using per-avatar multipliers.
+    let mut blink_targets = Vec::new();
     mesh_entities.sort_unstable();
     mesh_entities.dedup();
     for &entity in &mesh_entities {
@@ -584,6 +635,7 @@ fn bind_expressions(
     }
 
     for entry in &entries {
+        let [mouth_mul, blink_mul, look_at_mul] = budget.remaining(entry.owner);
         let multiplier = match entry.category {
             ExpressionCategory::Mouth => mouth_mul,
             ExpressionCategory::Blink => blink_mul,
@@ -595,13 +647,29 @@ fn bind_expressions(
         } else {
             entry.output_weight * multiplier
         };
-        if let Ok((_, _, _, _, _, _, _, mut effective)) = rig_expressions.get_mut(entry.entity) {
+        if let Ok((_, _, _, _, _, _, _, _, _, _, mut effective)) = rig_expressions.get_mut(entry.entity) {
             effective.0 = final_weight;
         }
         for &(entity, index, bind_weight) in &entry.binds {
             if let Ok(mut morph_weights) = morph_query.get_mut(entity) {
-                morph_weights.weights_mut()[index] += final_weight * bind_weight;
+                if let Some(weight) = morph_weights.weights_mut().get_mut(index) {
+                    *weight += final_weight * bind_weight;
+                    if entry.category == ExpressionCategory::Blink && final_weight > 0.0 && bind_weight > 0.0 {
+                        blink_targets.push((entity,index));
+                    }
+                }
             }
+        }
+    }
+    // Cap only shared morphs receiving a blink contribution. Do not scale
+    // unrelated smile or eyelids, and leave authored non-eye weights alone.
+    blink_targets.sort_unstable();
+    blink_targets.dedup();
+    for (entity,index) in blink_targets {
+        if let Ok(mut morphs) = morph_query.get_mut(entity)
+            && let Some(weight) = morphs.weights_mut().get_mut(index)
+        {
+            *weight = cap_blink_overlap(*weight);
         }
     }
 }

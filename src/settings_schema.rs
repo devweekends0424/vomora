@@ -42,7 +42,32 @@ pub(super) struct ShowPresetTts {
     pub(super) openai_tts_voice: String,
     pub(super) openai_tts_instructions: String,
     pub(super) openai_tts_speed: f32,
+    #[serde(default)]
+    pub(super) openai_realtime_speed: Option<f32>,
     pub(super) sample_rate_hz: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub(super) struct ShowPresetMetadata {
+    pub(super) note: String,
+    pub(super) tags: Vec<String>,
+    pub(super) favorite: bool,
+    pub(super) copied_from: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) imported_bgm_requested: bool,
+    pub(super) origin: ShowPresetOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ShowPresetOrigin {
+    #[default]
+    Unlabeled,
+    Custom,
+    Starter(super::starter_presets::StarterId),
+    Copy,
+    Imported,
 }
 
 /// Saved show-scene data. Runtime application and UI behavior remain in the
@@ -52,6 +77,7 @@ pub(super) struct ShowPresetTts {
 pub(super) struct ShowPreset {
     pub(super) id: String,
     pub(super) name: String,
+    pub(super) metadata: ShowPresetMetadata,
     pub(super) hotkey_slot: Option<ShowPresetHotkey>,
     pub(super) vrm_path: PathBuf,
     pub(super) persona_profile_id: String,
@@ -105,6 +131,17 @@ pub(super) struct ShowPreset {
     pub(super) speaking_motion_amplitude_metres: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PersonaVoiceOrigin {
+    SharedSnapshot,
+    Explicit,
+    Copied,
+    ImportedDefault,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Persisted character profile. Prompt bounds and card import/export validation
 /// remain in the parent module so this type move does not alter those policies.
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,6 +149,8 @@ pub(super) struct ShowPreset {
 pub(super) struct PersonaProfile {
     pub(super) id: String,
     pub(super) name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(super) call_name: String,
     pub(super) positive_prompt: String,
     pub(super) negative_prompt: String,
     /// None is a legacy setting. Resolve it once, before the user edits the prompt.
@@ -122,6 +161,8 @@ pub(super) struct PersonaProfile {
     pub(super) ferra_card: Option<FerraCharacterCard>,
     /// Missing in old settings; migration snapshots the current shared TTS configuration.
     pub(super) tts: Option<ShowPresetTts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) voice_origin: Option<PersonaVoiceOrigin>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -167,9 +208,10 @@ pub(crate) fn normalize_whisper_initial_prompt(prompt: &str) -> String {
 }
 
 pub(crate) fn migrate_whisper_initial_prompt(prompt: &mut String) {
-    let normalized = normalize_whisper_initial_prompt(prompt);
-    if normalized == PREVIOUS_DEFAULT_WHISPER_INITIAL_PROMPT
-        || normalized == LEGACY_DEFAULT_WHISPER_INITIAL_PROMPT
+    // Do not use the truncated speech-input representation to decide
+    // whether a saved phrase was customized.
+    if prompt == PREVIOUS_DEFAULT_WHISPER_INITIAL_PROMPT
+        || prompt == LEGACY_DEFAULT_WHISPER_INITIAL_PROMPT
     {
         *prompt = DEFAULT_WHISPER_INITIAL_PROMPT.to_owned();
     }
@@ -201,34 +243,32 @@ impl Default for ModelFirstPersonFraming {
     }
 }
 
+pub(crate) fn safe_first_person_values(pitch: f32, forward: f32, vertical: f32, fov: f32) -> [f32; 4] {
+    let defaults = ModelFirstPersonFraming::default();
+    [
+        super::finite_clamp(pitch, 0.0, 85.0, defaults.pitch_degrees),
+        super::finite_clamp(forward, 0.0, 0.25, defaults.forward_offset_metres),
+        super::finite_clamp(vertical, -0.20, 0.15, defaults.vertical_offset_metres),
+        super::finite_clamp(fov, 40.0, 100.0, defaults.fov_degrees),
+    ]
+}
+
 /// Normalize persisted per-model camera framings with the legacy policy:
 /// discard empty paths, clamp non-finite/out-of-range values, keep the newest
 /// duplicate path, and retain only the newest bounded set.
 pub(crate) fn normalize_first_person_profiles(
     profiles: Vec<ModelFirstPersonFraming>,
 ) -> Vec<ModelFirstPersonFraming> {
-    let defaults = ModelFirstPersonFraming::default();
     let mut normalized = Vec::new();
     for mut profile in profiles {
         if profile.vrm_path.as_os_str().is_empty() {
             continue;
         }
-        profile.pitch_degrees =
-            super::finite_clamp(profile.pitch_degrees, 0.0, 85.0, defaults.pitch_degrees);
-        profile.forward_offset_metres = super::finite_clamp(
-            profile.forward_offset_metres,
-            0.0,
-            0.25,
-            defaults.forward_offset_metres,
-        );
-        profile.vertical_offset_metres = super::finite_clamp(
-            profile.vertical_offset_metres,
-            -0.20,
-            0.15,
-            defaults.vertical_offset_metres,
-        );
-        profile.fov_degrees =
-            super::finite_clamp(profile.fov_degrees, 40.0, 100.0, defaults.fov_degrees);
+        [
+            profile.pitch_degrees, profile.forward_offset_metres,
+            profile.vertical_offset_metres, profile.fov_degrees,
+        ] = safe_first_person_values(profile.pitch_degrees, profile.forward_offset_metres,
+                                     profile.vertical_offset_metres, profile.fov_degrees);
         if let Some(previous) = normalized
             .iter()
             .position(|entry: &ModelFirstPersonFraming| entry.vrm_path == profile.vrm_path)

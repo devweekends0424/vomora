@@ -15,6 +15,32 @@ pub struct VmcBlendWeight<'a> {
     pub value: f32,
 }
 
+/// Only aliases already emitted by the legacy VMC sender. The input is the
+/// resolved VRM expression weight, never a model-defined name on the wire.
+pub(super) fn effective_face_weights(
+    mut read: impl FnMut(&str) -> Option<f32>,
+) -> [VmcBlendWeight<'static>; 12] {
+    const MAP: [(&str, &str); 12] = [
+        ("Joy", "happy"), ("Angry", "angry"), ("Sorrow", "sad"), ("Fun", "relaxed"),
+        ("Surprised", "surprised"), ("Blink_L", "blinkLeft"), ("Blink_R", "blinkRight"),
+        ("A", "aa"), ("I", "ih"), ("U", "ou"), ("E", "ee"), ("O", "oh"),
+    ];
+    let finite = |weight: Option<f32>| weight.filter(|x| x.is_finite())
+        .map_or(0.0, |x| x.clamp(0.0, 1.0));
+    let shared_blink = finite(read("blink"));
+    MAP.map(|(name, source)| {
+        let mut value = finite(read(source));
+        if matches!(name, "Blink_L" | "Blink_R") {
+            value = value.max(shared_blink);
+        }
+        VmcBlendWeight { name, value }
+    })
+}
+
+pub(super) fn effective_face_allowed(output: bool, opted_in: bool, vmc_face_input: bool) -> bool {
+    output && opted_in && !vmc_face_input
+}
+
 /// Normalize a finite, non-degenerate quaternion before sending it to a VMC
 /// receiver. Invalid values are rejected instead of being serialized as OSC.
 pub fn normalized_quaternion(rotation: Quat) -> Option<Quat> {
@@ -408,5 +434,38 @@ mod tests {
         let mut received = vec![0; 2048];
         let count = receiver.recv(&mut received).unwrap();
         assert_eq!(&received[..count], packet);
+    }
+}
+
+#[cfg(test)]
+mod effective_tests {
+    use super::*;
+
+    #[test]
+    fn effective_output_is_opt_in_and_never_replays_received_face_weights() {
+        assert!(!effective_face_allowed(false, true, false));
+        assert!(!effective_face_allowed(true, false, false));
+        assert!(!effective_face_allowed(true, true, true));
+        assert!(effective_face_allowed(true, true, false));
+    }
+
+    #[test]
+    fn effective_weights_only_read_allowlisted_names_and_keep_zeroes() {
+        let result = effective_face_weights(|source| match source {
+            "happy" => Some(0.7),
+            "blink" => Some(0.3),
+            "blinkRight" => Some(0.8),
+            "aa" => Some(f32::NAN),
+            "oh" => Some(8.0),
+            "angry" | "sad" | "relaxed" | "surprised" | "blinkLeft" | "ih" | "ou" | "ee" => None,
+            _ => panic!("unexpected source"),
+        });
+        assert_eq!(result.len(), 12);
+        let value = |name| result.iter().find(|w| w.name == name).unwrap().value;
+        assert_eq!(value("Joy"), 0.7);
+        assert_eq!(value("Blink_L"), 0.3);
+        assert_eq!(value("Blink_R"), 0.8);
+        assert_eq!(value("A"), 0.0);
+        assert_eq!(value("O"), 1.0);
     }
 }
