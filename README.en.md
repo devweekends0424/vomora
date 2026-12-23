@@ -1,59 +1,63 @@
-# vomora 0.2.2 — Source Preview
+# vomora
 
-[日本語](README.md) · [What to bring for each feature](HELP.md#english) · [Cast stage guide](docs/STAGE.md#english)
+**Create your own virtual cast.**
 
-**Give your VRM avatar a voice with local AI.**
+Bring your own AI, avatars and voices together on a stage of your own.
 
-vomora is a desktop app for pairing your own VRM avatar with a local AI model and a voice of your choice. Connect a server you already use, such as Ollama or LM Studio. The app includes controls for silent, avatar-only recording and offline WAV voice effects that don't use a microphone. It is built with Rust and Bevy.
+![Source 0.2.2](https://img.shields.io/badge/source-0.2.2-4658a4) ![Rust](https://img.shields.io/badge/built_with-Rust-orange) ![Bevy](https://img.shields.io/badge/engine-Bevy-256b75) ![MIT or Apache-2.0](https://img.shields.io/badge/license-MIT_or_Apache--2.0-blue)
 
-The name comes from *voice* and *mora*, a unit of timing in Japanese speech.
+[日本語](README.md) · [Quick start](#try-it-locally) · [Help](HELP.md#english) · [Cast stage guide](docs/STAGE.md#english)
 
-## Free to use. Forks welcome.
+## Turn conversations into a virtual show
 
-The application source is available under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option. You can fork, modify, and redistribute it under the terms of the license you choose. Third-party code, assets, and external services have separate terms; external services may cost money. See the [third-party notices](THIRD_PARTY_NOTICES.md).
+vomora is a local-first VRM desktop app built with Rust and Bevy. Start with one avatar or assemble a cast for multi-character roleplay. Combine voices, expressions and camera framing to make a conversation feel like your own show or story.
 
-Copyright (c) 2026 Mora Cabin.
+![Actual three-avatar display test](https://raw.githubusercontent.com/devweekends0424/vomora/43ef39694fd3d11d511f6806024854ba3542f415/stage-preview.png)
 
-## Where to get the software and models
+*An actual muted Mac display test of an earlier 0.2.2 source candidate, using sample VRM models. This is a rendering example, not a demonstration of conversation or live streaming. [Model credits and terms](https://github.com/devweekends0424/vomora/blob/43ef39694fd3d11d511f6806024854ba3542f415/README.md).*
 
-- **vomora source**: see [how to build and run it](#try-it-locally). The [feature requirements table](docs/FEATURE-REQUIREMENTS.md) lists what you need separately.
-- **Separately distributed models and avatars**: see [external model sources](HELP.md#choosing-a-model-for-live-conversation) and [how to obtain a VRM](docs/VRM.md). Those model links do not distribute vomora itself.
+## Fork it. Remix it. Make it yours.
 
-## Display language
+**No need to ask for permission or contact us first.**
 
-Use the 日本語 / English menu at the top of the control panel to switch the main controls. The choice is saved for the next launch. Some advanced controls, technical diagnostics, and errors are still in Japanese. This does not change the language of AI replies or speech.
+- Build your own AI character, VTuber tool, or creative application.
+- Reuse individual components, redesign the interface, or add your own conversation features.
+- Use, change and redistribute the application code for personal or commercial projects.
+
+Choose either the [MIT License](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE) for the application code and follow its terms, including the required copyright and license notices. Third-party code, VRM assets, model weights and speech services have their own terms. [Third-party notices](THIRD_PARTY_NOTICES.md).
+
+## What you can make with 0.2.2
+
+| Feature | What it offers |
+| --- | --- |
+| Multi-avatar cast | Give each VRM a name and voice; adjust pitch with compatible engines. Scripted dialogue and AI roleplay |
+| Automatic camera | Wide shot, fixed actor framing, or speaker tracking |
+| Local AI | Ollama, LM Studio, llama.cpp, MLX-LM, oMLX, or a compatible OpenAI API server |
+| Expression and voice | Automatic expressions, lip sync, automatic or manually selected audio output |
+| Video and streaming | OBS window capture, optional macOS Syphon, captions, silent avatar-only recording |
+
+Script playback requires neither an LLM nor a LoRA adapter. External services are optional; local routes do not automatically fall back to the cloud. Availability varies by OS and speech/video backend.
 
 ## Try it locally
 
-The source archive is not an installer. It does not contain a prebuilt .app, installers, VRM avatars, model weights, speech engines, or credentials. The version here identifies the source candidate, not a published GitHub tag.
-
-[Recommended first run: avatar, chat, then voice](HELP.md#recommended-first-run-avatar-chat-then-voice) · [Local model server not running?](HELP.md#local-model-server-not-running)
-
-You need Rust and Cargo. On Linux, see [Bevy's Linux build requirements](https://github.com/bevyengine/bevy/blob/main/docs/linux_dependencies.md).
+1. Install Rust and Cargo, clone and launch the source.
+2. Load a VRM 1.0 model you have permission to use.
+3. Connect your preferred local LLM and compatible speech engine.
 
 ```sh
-cargo build --locked
+git clone https://github.com/devweekends0424/vomora.git
+cd vomora
 cargo run --locked
 ```
 
-Bring a VRM 1.0 avatar you have permission to use. Models and speech engines are not bundled. Start your local model server separately, then choose it in the app and confirm its URL and model ID. See the [Japanese setup guide](README.md#ローカルllmを選ぶ) for connection examples.
+[Linux system requirements](https://github.com/bevyengine/bevy/blob/main/docs/linux_dependencies.md) · [What to bring for each feature](docs/FEATURE-REQUIREMENTS.md) · [VRM models](docs/VRM.md)
 
-## New in 0.2.2
-
-- Put multiple VRM avatars on stage and give each actor a display name and a voice. Pitch offsets are available with compatible speech engines.
-- Play numbered dialogue scripts or use a local AI model for roleplay. Script playback needs neither an LLM nor a LoRA adapter.
-- Choose a wide shot, frame a selected actor, or follow whoever is speaking. See the [cast stage guide](docs/STAGE.md#english).
-- On a Mac running a standard build of the same implementation before the version bump, we saw all three avatars, verified fixed framing for actor 2, and saw the camera follow speech and return to wide. The app logged completion for all three lines. Listening confirmation, the new framing over Syphon, and the Linux/Windows GUI remain unverified.
+[First run: avatar, chat, then voice](HELP.md#recommended-first-run-avatar-chat-then-voice) · [Local model server not running?](HELP.md#local-model-server-not-running) · [Connection examples](docs/SETUP.md#ローカルllmを選ぶ)
 
 ## Preview status
 
-[Candidate identity and scope](docs/RELEASE-NOTES.md#候補の識別--candidate-identity) and [compatibility evidence by OS and path](docs/COMPATIBILITY-EVIDENCE.md). Historical checks do not cover the final integrated candidate.
+**0.2.2 source preview.** No prebuilt .app, installer, VRM, model weights, speech engine, or credentials are bundled. The default build does not require Apple SDKs, Xcode, Swift, or Syphon. A Mac build and an earlier three-avatar display check passed; full physical audio, GUI roleplay, streaming, and Linux/Windows GUI acceptance remain separate.
 
-An earlier candidate passed an all-targets check on Debian 13 (x86-64). Earlier preview builds also covered macOS avatar rendering and a native Linux build plus offline WAV conversion. Those checks are not acceptance tests for a later candidate. Live replies from the new connection controls, Linux and Windows GUI, recording, OBS integration, and live audio have not been verified on this release candidate. The default build does not require Apple SDKs, Xcode, Swift, or Syphon.
+[Detailed setup](docs/SETUP.en.md) · [Compatibility evidence](docs/COMPATIBILITY-EVIDENCE.md) · [Release notes](docs/RELEASE-NOTES.md) · [Public release checklist](PUBLIC_RELEASE_CHECKLIST.md)
 
-
-### OBS captions and Syphon (update candidate)
-
-- In Stream Output / OBS, enable captions for the current session only. Set an OBS text source to read the displayed UTF-8 file. Captions start off. AI captions show after playback; microphone captions show after manually requested transcription, even before sending a chat message. Check them in a private preview first. This feature does not continuously record.
-- Syphon-enabled macOS builds can optionally start sending video on launch. This is off by default and never starts streaming or recording in OBS. The standard build requires neither Syphon nor Apple SDKs.
-- Native macOS speech now sanitizes angle markup so known expression tags do not cause silent output. The private development build passed a test utterance and automatic OBS video reconnection on Mac. Physical microphone captions and the Linux/Windows GUI remain unverified for this public candidate.
+Copyright (c) 2026 Mora Cabin. The name combines voice and mora, a unit of timing in Japanese speech.
